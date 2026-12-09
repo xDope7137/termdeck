@@ -415,6 +415,20 @@ const httpOf = (origin) => origin.replace(/^ws/, 'http');
 // What the next hello reports about the link, so the master's log shows which machines
 // fall back and how bad the route was when they did.
 const link = { failovers: 0, reason: null, rtt: null };
+// The longest this process froze between two heartbeats. A machine that is out of CPU or
+// swapping misses the master's pongs exactly like a bad network does, and the owner's
+// fix is different, so every heartbeat says how long the event loop stalled
+// (lib/cloud/link-health.js turns it into "this machine is overloaded"). 20 ms
+// resolution costs one timer; reset after each send so each number covers one beat.
+const loopDelay = (() => {
+  try { const h = require('perf_hooks').monitorEventLoopDelay({ resolution: 20 }); h.enable(); return h; } catch { return null; }
+})();
+const takeStallMs = () => {
+  if (!loopDelay) return undefined;
+  const ms = Math.round(loopDelay.max / 1e6);
+  loopDelay.reset();
+  return Number.isFinite(ms) ? ms : undefined;
+};
 
 const probe = (origin, timeoutMs) => endpointsLib.probe(httpOf(origin), timeoutMs);
 const fmtMs = (ms) => (Number.isFinite(ms) ? `${ms}ms` : 'no answer');
@@ -1055,7 +1069,7 @@ function dial() {
     heartbeat = setInterval(() => {
       if (ws.readyState !== WebSocket.OPEN) return;
       const n = health.beat(Date.now(), ws.bufferedAmount);
-      try { ws.send(JSON.stringify({ type: 'heartbeat', n, rtt: health.rtt() ?? undefined, codex: fs.existsSync(ENGINES.codex), grok: fs.existsSync(ENGINES.grok), antigravity: fs.existsSync(ENGINES.antigravity) })); } catch {}
+      try { ws.send(JSON.stringify({ type: 'heartbeat', n, rtt: health.rtt() ?? undefined, stall: takeStallMs(), codex: fs.existsSync(ENGINES.codex), grok: fs.existsSync(ENGINES.grok), antigravity: fs.existsSync(ENGINES.antigravity) })); } catch {}
       const verdict = endpoints && welcomed ? health.verdict() : null;
       if (!verdict) return;
       linkLost = verdict;

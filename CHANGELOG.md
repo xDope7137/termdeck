@@ -4,6 +4,17 @@ Termdeck ships continuously: 1,110 production deploys in the first 146 days. Thi
 curated version: the changes a user would notice, newest first. Agents self-update, so
 anything marked *(agent)* reaches connected machines on its own.
 
+## 0.1.1796 · 2026-12-09
+
+Agent release: **0.1.1006** (npm `termdeck-agent` 1.1.1006).
+
+- **Unstable connection warning**. When a machine keeps dropping its link to Termdeck, or answers
+  slowly for minutes at a time, its card gets an **unstable connection** badge. Its page shows how
+  many times it dropped and how slow replies were, with what to try, and an open chat on it says
+  why it stalls. Drops many machines share are Termdeck's and never count against yours.
+- **Machine overloaded** *(agent)*. The agent now reports when it froze for seconds at a time, so a
+  machine short on memory or CPU is told that, instead of being blamed on its network.
+
 ## 0.1.1792 · 2026-12-09
 
 Agent release: **0.1.1005** (npm `termdeck-agent` 1.1.1005).
