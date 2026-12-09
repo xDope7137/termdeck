@@ -29,7 +29,7 @@ async function mapLimit(items, fn, limit = DEFAULT_LIMIT) {
   return out;
 }
 
-module.exports = { mapLimit, DEFAULT_LIMIT };
+module.exports = { mapLimit };
 
 // Self-check: node lib/pool.js — no disk, no network.
 if (require.main === module) {

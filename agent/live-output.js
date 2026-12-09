@@ -394,4 +394,4 @@ function createLiveOutput(opts = {}) {
   return { intercept, stop, tailing: (run) => (states.get(run) ? states.get(run).tails.size : 0) };
 }
 
-module.exports = { createLiveOutput, resolveTaskOutput, resolveTasksDir, listOutputs, openOutput, scratchRoot, scratchRoots, tmpdirOf, SHELL_TOOLS, DEFAULTS };
+module.exports = { createLiveOutput, resolveTaskOutput, openOutput, scratchRoot, scratchRoots, SHELL_TOOLS, DEFAULTS };

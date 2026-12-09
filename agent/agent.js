@@ -477,14 +477,9 @@ function armReroute(sock) {
 
 if (!TOKEN) { console.error('TERMDECK_AGENT_TOKEN is required'); process.exit(1); }
 
-// This agent used to POST its own errors to Datadog's log intake. That is GONE:
-// the agent runs on the customer's machine, so it was the one surface that sent
-// anything off that box to a third party, and it is exactly the thing the
-// trust-inversion design elsewhere in this file goes out of its way to avoid.
-//
-// Nothing is lost locally — all four of its call sites were paired with a
-// log.error/log.warn on the very next line, and agent/log.js is what the
-// customer hands us anyway (redacted, bounded, rotated).
+// Errors stay on this box. The agent runs on the customer's machine and sends
+// nothing to a third party; agent/log.js is the record (redacted, bounded,
+// rotated), and it leaves the machine only when the customer hands it over.
 
 // Re-fetch our own 3 files from the master (same files install.sh already trusts and
 // downloaded), npm install, then exit — the OS-level supervisor that install.sh registered

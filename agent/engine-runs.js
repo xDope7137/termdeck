@@ -1798,4 +1798,4 @@ function createRunRegistry(opts = {}) {
 
 const registry = createRunRegistry();
 
-module.exports = { createRunRegistry, registry, DEFAULTS, restoredClaudeCost, killTree, cmdShimSpawn, checkClaudeArgs, codexNativeWanted };
+module.exports = { createRunRegistry, registry, DEFAULTS, restoredClaudeCost, killTree, cmdShimSpawn, checkClaudeArgs };

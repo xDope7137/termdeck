@@ -280,6 +280,15 @@ function stripTeammateText(text) {
   return msgs.map((m) => (m.from && m.from !== 'team-lead' && m.from !== 'system' ? `${m.from}: ${m.text}` : m.text)).join('\n\n');
 }
 
+// A worker's (or the team's own) message in the lead's chat: nobody typed it. The
+// lead's message in a worker's chat is that worker's prompt and is not one of these.
+function isTeammateReport(content) {
+  const texts = typeof content === 'string' ? [content]
+    : Array.isArray(content) ? content.filter((b) => b && b.type === 'text' && typeof b.text === 'string').map((b) => b.text) : [];
+  const msgs = texts.map(teammateMessages);
+  return msgs.length > 0 && msgs.every((m) => m && m.length > 0 && m.every((x) => x.from !== 'team-lead'));
+}
+
 function userStringBlocks(text) {
   if (isTeammateText(text)) return [{ kind: 'text', text: stripTeammateText(text) }];
   const command = text.match(COMMAND_RE);
@@ -1077,6 +1086,7 @@ function recordToMessage(rec, allowSidechain = false) {
     uuid: rec.uuid || null,
     timestamp: rec.timestamp || null,
     blocks,
+    ...(rec.type === 'user' && isTeammateReport(msg.content) ? { teammate: true } : {}),
   };
 }
 
@@ -1724,9 +1734,19 @@ function scanShellLines(text, pending, out, ended, runs = null, mates = null) {
     }
     // Cheap reject: most lines of a transcript are none of the three.
     if (!line.includes('run_in_background') && !line.includes('running in background')
-      && !line.includes('backgroundTaskId') && !line.includes('"name":"Bash"') && !line.includes('"name":"PowerShell"')) continue;
+      && !line.includes('backgroundTaskId') && !line.includes('"name":"Bash"') && !line.includes('"name":"PowerShell"')
+      && !line.includes('"task_type":"local_bash"')) continue;
     let rec;
     try { rec = JSON.parse(line); } catch { continue; }
+    // A TaskStop ends a shell with no <task-notification> behind it: the CLI
+    // writes only the tool's result, { task_id, task_type: 'local_bash' }. The
+    // live path reads the same fields (lib/claude-events.js); without this a
+    // stopped shell read back from disk had no ending and said "not tracked".
+    const stopped = rec && rec.type === 'user' && rec.toolUseResult;
+    if (stopped && typeof stopped.task_id === 'string' && stopped.task_id && stopped.task_type === 'local_bash') {
+      ended.set(stopped.task_id, { status: 'stopped', endedAt: Date.parse(rec.timestamp || '') || null });
+      continue;
+    }
     const content = rec && rec.message && rec.message.content;
     if (!Array.isArray(content)) continue;
     for (const b of content) {

@@ -70,6 +70,15 @@ const MAX_TEXT_BYTES = 256 * 1024;
 // composer.js), so one limit governs every image in the product rather than a
 // screenshot being viewable in one panel and refused in the other.
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+// A download. Both sides import these two, so the agent that enforces them and the
+// master that counts by them cannot disagree. The piece is small on purpose: pieces
+// share one socket with every live chat on the machine, only one is ever in flight
+// per download, and at 1 Mbit/s up a piece holds the socket for about two seconds.
+const DOWNLOAD_PIECE_BYTES = 256 * 1024;
+// Office files, pictures, archives and several minutes of phone video fit. Not
+// unbounded, because every byte crosses the customer's uplink and the master's own
+// bandwidth, and a download cannot be resumed.
+const MAX_DOWNLOAD_BYTES = 500 * 1024 * 1024;
 // A NUL in the first few KB is the binary sniff. Text files that are genuinely
 // UTF-16 will read as binary; that is the safe direction to be wrong in.
 const SNIFF_BYTES = 8 * 1024;
@@ -208,13 +217,35 @@ function contained(target, root, caseInsensitive) {
 // Fail-closed on every error, including ENOENT: "does not exist" and "exists
 // somewhere I may not look" are answered the same way for a path that never
 // resolved, because we cannot tell them apart without looking.
-async function resolveTarget(root, segments, { caseInsensitive = process.platform === 'win32' } = {}) {
+async function resolveTarget(root, segments, { caseInsensitive = process.platform === 'win32', windows = process.platform === 'win32' } = {}) {
+  // No Windows name holds a colon. `notes.pem::$DATA` names a stream of a file, and
+  // by that spelling it has none of the extensions the hidden-file rule looks for.
+  if (windows && segments.some((s) => s.includes(':'))) return badPath('path not permitted');
   const requested = segments.length ? path.join(root, ...segments) : root;
   let target;
   try {
     target = await fsp.realpath(requested);
   } catch (err) {
-    if (err && err.code === 'ENOENT') return { error: 'File not found', code: 'NOT_FOUND' };
+    if (err && err.code === 'ENOENT') {
+      // A link whose target is missing resolves to ENOENT too, and a write through it
+      // makes that target wherever it is. So where there is a link, the deepest part
+      // that exists has to resolve inside the root.
+      let deepest = root;
+      let linked = false;
+      for (let i = 1; i <= segments.length; i++) {
+        const part = path.join(root, ...segments.slice(0, i));
+        let st;
+        try { st = await fsp.lstat(part); } catch { break; }
+        deepest = part;
+        if (st.isSymbolicLink()) linked = true;
+      }
+      if (linked) {
+        let real;
+        try { real = await fsp.realpath(deepest); } catch { return { error: 'path not permitted', code: 'OUT_OF_ROOT' }; }
+        if (!contained(real, root, caseInsensitive)) return { error: 'path not permitted', code: 'OUT_OF_ROOT' };
+      }
+      return { error: 'File not found', code: 'NOT_FOUND' };
+    }
     return { error: 'path not permitted', code: 'OUT_OF_ROOT' };
   }
   // The prefix test needs the separator, or root `/tmp/proj` would contain
@@ -381,6 +412,66 @@ async function readFileCapped(target) {
   return { kind: 'text', content: buf.toString('utf8'), size: st.size, truncated: st.size > buf.length };
 }
 
+// A whole file, opened once for a download and read in pieces off that one handle, so
+// what was checked is what is sent whatever happens to the NAME in between. `target`
+// must be resolveTarget's answer. Returns { fh, size, stamp } or { error, code }; the
+// caller closes fh. O_NONBLOCK so a fifo swapped in cannot hang the open, O_NOFOLLOW so
+// a link swapped in is not followed (neither exists on Windows), and the identity
+// check afterwards is what covers a swapped parent folder on every platform.
+const OPEN_FLAGS = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0) | (fs.constants.O_NOFOLLOW || 0);
+const tooLarge = (size) => ({ error: `This file is ${mb(size)}, over the ${mb(MAX_DOWNLOAD_BYTES)} download limit`, code: 'TOO_LARGE' });
+const moved = { error: 'The file changed while it was being opened', code: 'FILE_CHANGED' };
+async function openForSend(target) {
+  const notAFile = (st) => (st.isDirectory() ? { error: 'That is a folder', code: 'IS_DIR' } : !st.isFile() ? { error: 'Not a regular file', code: 'NOT_A_FILE' } : null);
+  let before;
+  try { before = await fsp.stat(target, { bigint: true }); } catch { return { error: 'File not found', code: 'NOT_FOUND' }; }
+  if (notAFile(before)) return notAFile(before);
+  if (before.size > BigInt(MAX_DOWNLOAD_BYTES)) return tooLarge(Number(before.size));
+  let fh;
+  try {
+    fh = await fsp.open(target, OPEN_FLAGS);
+  } catch (err) {
+    if (err.code === 'ENOENT') return { error: 'File not found', code: 'NOT_FOUND' };
+    if (err.code === 'ELOOP') return moved;
+    if (err.code === 'EBUSY') return { error: 'Another program on this machine has the file locked', code: 'FILE_BUSY' };
+    throw err;
+  }
+  let keep = false;
+  try {
+    const st = await fh.stat({ bigint: true });
+    if (notAFile(st)) return notAFile(st);
+    if (st.size > BigInt(MAX_DOWNLOAD_BYTES)) return tooLarge(Number(st.size));
+    // Did a folder on the way turn into a link between the check and the open?
+    let real;
+    try { real = await fsp.realpath(target); } catch { return moved; }
+    const now = real === target ? await fsp.stat(target, { bigint: true }).catch(() => null) : null;
+    if (!now || now.ino !== st.ino || now.dev !== st.dev || before.ino !== st.ino || before.dev !== st.dev) return moved;
+    keep = true;
+    return { fh, size: Number(st.size), stamp: sendStamp(st) };
+  } finally {
+    if (!keep) await fh.close().catch(() => {});
+  }
+}
+
+const sendStamp = (st) => `${st.size}:${st.mtimeNs}`;
+
+// One piece, from a handle openForSend gave. Throws FILE_CHANGED when the file is no
+// longer the one that was opened: half of one version and half of the next is a
+// corrupt spreadsheet that looks like a finished download.
+async function readPiece({ fh, size, stamp }, offset) {
+  const changed = () => Object.assign(new Error('The file changed while it was being sent'), { code: 'FILE_CHANGED' });
+  const want = Math.min(DOWNLOAD_PIECE_BYTES, size - offset);
+  const data = Buffer.alloc(want);
+  let got = 0;
+  while (got < want) {
+    const { bytesRead } = await fh.read(data, got, want - got, offset + got);
+    if (!bytesRead) throw changed();
+    got += bytesRead;
+  }
+  if (sendStamp(await fh.stat({ bigint: true })) !== stamp) throw changed();
+  return data;
+}
+
 // Explicit length, from a file descriptor: fsp.readFile on a fifo or /dev/zero
 // never returns, and "the caller asked for a file in their own project" is not
 // a guarantee that it is one.
@@ -406,13 +497,10 @@ module.exports = {
   imageTypeFor,
   listDir,
   readFileCapped,
+  openForSend,
+  readPiece,
   validateFindQuery,
-  walkProject,
-  rankMatches,
   createFinder,
-  MAX_WALK_ENTRIES,
-  MAX_FIND_RESULTS,
-  MAX_FIND_QUERY,
   MAX_REL_LEN,
   MAX_SEGMENTS,
   MAX_ENTRIES,

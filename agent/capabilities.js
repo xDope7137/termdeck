@@ -1876,8 +1876,10 @@ function makeCapabilities(send, opts = {}) {
   };
   const projectFilesError = { onError: (e) => ({ error: denied(e) ? 'Permission denied' : (e.code || e.message), code: denied(e) ? 'DENIED' : 'FILES_FAILED' }) };
 
-  defineOp('projectFiles', async (m) => {
-    if (!projectFilesLib || !indexHeadLib) throw fail('agent is out of date (project-files module missing). Update the agent', 'AGENT_OUTDATED');
+  // The one file or folder a request means, or a refusal. Every gate there is, in one
+  // copy, because a listing, a read and a download must never disagree about it.
+  // `readsFile` is whether the caller wants a file's bytes (the image exemption).
+  const projectTargetOf = async (m, readsFile) => {
     // The string test first, before a single fs call. See validateRelPath.
     const v = projectFilesLib.validateRelPath(m.relPath);
     if (v.error) throw fail(v.error, v.code);
@@ -1901,7 +1903,7 @@ function makeCapabilities(send, opts = {}) {
     // hidden path that names no image is still refused before anything touches disk.
     const refuseHidden = (seg) => fail(`Hidden and sensitive files are turned off for this project (${seg})`, 'HIDDEN_BLOCKED');
     const asked = m.includeHidden ? null : projectFilesLib.hiddenSegment(v.segments);
-    if (asked && !(m.op === 'read' && projectFilesLib.imageTypeFor(m.relPath))) throw refuseHidden(asked);
+    if (asked && !(readsFile && projectFilesLib.imageTypeFor(m.relPath))) throw refuseHidden(asked);
 
     const r = await projectFilesLib.resolveTarget(root, v.segments);
     if (r.error) throw fail(r.error, r.code);
@@ -1916,19 +1918,94 @@ function makeCapabilities(send, opts = {}) {
     if (!m.includeHidden) {
       const real = path.relative(root, r.target).split(path.sep).filter(Boolean);
       const hidden = projectFilesLib.hiddenSegment(real);
-      if (hidden && !(m.op === 'read' && projectFilesLib.imageTypeFor(r.target))) throw refuseHidden(hidden);
+      if (hidden && !(readsFile && projectFilesLib.imageTypeFor(r.target))) throw refuseHidden(hidden);
     }
+    return { root, target: r.target };
+  };
 
-    // Every read below uses r.target, the RESOLVED path, never the request string.
+  defineOp('projectFiles', async (m) => {
+    if (!projectFilesLib || !indexHeadLib) throw fail('agent is out of date (project-files module missing). Update the agent', 'AGENT_OUTDATED');
+    const { root, target } = await projectTargetOf(m, m.op === 'read');
+    // Every read below uses `target`, the RESOLVED path, never the request string.
     // Same TOCTOU rule as restore and mutate.
     if (m.op === 'read') {
-      const data = await projectFilesLib.readFileCapped(r.target);
+      const data = await projectFilesLib.readFileCapped(target);
       if (data.error) throw fail(data.error, data.code);
-      return { name: path.basename(r.target), ...data };
+      return { name: path.basename(target), ...data };
     }
     // `list`, the row's defaultOp.
-    return { root, sep: path.sep, ...(await projectFilesLib.listDir(root, r.target, { includeHidden: !!m.includeHidden })) };
+    return { root, sep: path.sep, ...(await projectFilesLib.listDir(root, target, { includeHidden: !!m.includeHidden })) };
   }, projectFilesError);
+
+  // A whole file of any type, for a download. `open` runs the same gates as a read and
+  // keeps the handle; `read` names that handle and an offset, never a path; `close` is
+  // the person cancelling, or the end. The master asks for one piece at a time, so
+  // nothing is queued here and a cancelled download simply stops being asked for.
+  // The handles are this connection's: park() closes them.
+  defineOp('projectDownload', async (m) => {
+    if (!projectFilesLib || !projectFilesLib.openForSend || !indexHeadLib) throw fail('agent is out of date (project-files module missing). Update the agent', 'AGENT_OUTDATED');
+    if (m.op === 'open') {
+      if (downloads.size + downloadsOpening >= MAX_DOWNLOADS) throw fail('Too many downloads from this machine at once', 'BUSY');
+      const epoch = downloadEpoch;
+      downloadsOpening += 1;
+      try {
+        const { target } = await projectTargetOf(m, true);
+        const opened = await projectFilesLib.openForSend(target);
+        if (opened.error) throw fail(opened.error, opened.code);
+        if (epoch !== downloadEpoch) {
+          await opened.fh.close().catch(() => {});
+          throw fail('The connection closed', 'NO_DOWNLOAD');
+        }
+        const handle = `d${++downloadSeq}`;
+        const d = { ...opened, timer: null };
+        downloads.set(handle, d);
+        touchDownload(handle, d);
+        return { handle, size: opened.size };
+      } finally {
+        downloadsOpening -= 1;
+      }
+    }
+    const d = typeof m.handle === 'string' ? downloads.get(m.handle) : null;
+    if (m.op === 'close') { if (d) endDownload(m.handle); return {}; }
+    if (m.op === 'read') {
+      if (!d) throw fail('This download has ended', 'NO_DOWNLOAD');
+      if (!Number.isSafeInteger(m.offset) || m.offset < 0 || m.offset > d.size) throw fail('bad offset', 'BAD_OFFSET');
+      touchDownload(m.handle, d);
+      try {
+        return { data: await projectFilesLib.readPiece(d, m.offset) };
+      } catch (e) {
+        endDownload(m.handle);
+        throw e;
+      }
+    }
+    throw noBranch('projectDownload', m.op);
+  }, { onError: (e) => (e && e.code === 'FILE_CHANGED' ? { error: e.message, code: e.code } : projectFilesError.onError(e)) });
+
+  // Enough for a few chips clicked in a row. Each is one open file and one buffer.
+  const MAX_DOWNLOADS = 4;
+  // A master that went away without saying close. A browser that is merely slow keeps
+  // asking; one paused for longer than this has to start again.
+  const DOWNLOAD_IDLE_MS = opts.downloadIdleMs || 120_000;
+  const downloads = new Map(); // handle -> { fh, size, stamp, timer }
+  let downloadSeq = 0;
+  let downloadsOpening = 0;
+  let downloadEpoch = 0; // moves when the connection ends, so an open in flight is not kept
+  const endDownload = (handle) => {
+    const d = downloads.get(handle);
+    if (!d) return;
+    downloads.delete(handle);
+    clearTimeout(d.timer);
+    d.fh.close().catch(() => {}); // waits for a read in flight by itself
+  };
+  const touchDownload = (handle, d) => {
+    clearTimeout(d.timer);
+    d.timer = setTimeout(() => endDownload(handle), DOWNLOAD_IDLE_MS);
+    if (d.timer.unref) d.timer.unref();
+  };
+  const endDownloads = () => {
+    downloadEpoch += 1;
+    for (const handle of [...downloads.keys()]) endDownload(handle);
+  };
 
   // `@` search over the same root, on the same hidden-files terms as a listing.
   // The query only filters names the walk already holds; it never reaches a path.
@@ -3154,6 +3231,7 @@ function makeCapabilities(send, opts = {}) {
     engineSubs.clear();
     for (const off of codexWatches.values()) off();
     codexWatches.clear();
+    endDownloads();
     for (const w of watchers.values()) try { w.close(); } catch {}
     for (const b of watchBatches.values()) if (b.timer) clearTimeout(b.timer);
     watchers.clear(); watchBatches.clear();
@@ -3166,6 +3244,7 @@ function makeCapabilities(send, opts = {}) {
     engineSubs.clear();
     for (const off of codexWatches.values()) off();
     codexWatches.clear();
+    endDownloads();
     runs.destroyAll();
     for (const w of watchers.values()) try { w.close(); } catch {}
     for (const b of watchBatches.values()) if (b.timer) clearTimeout(b.timer);

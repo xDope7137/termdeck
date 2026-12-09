@@ -162,5 +162,5 @@ function lastModel(records) {
 module.exports = {
   recapDue, cacheTtlMs, delayMs, cacheFresh, recapsEnabled, cleanRecap,
   awaySummaryRecord, lastMessage, lastModel,
-  DELAY_MS, CACHE_TTL_5M, CACHE_TTL_1H, TEXT_MAX,
+  CACHE_TTL_5M, CACHE_TTL_1H, TEXT_MAX,
 };

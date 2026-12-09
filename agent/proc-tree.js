@@ -284,4 +284,4 @@ async function reapCommands(rootPid, commands, { rows = null, graceMs = 1500, ki
   return matched;
 }
 
-module.exports = { list, descendants, snapshot, reapCommands, commandMatches, matchScore };
+module.exports = { list, descendants, snapshot, reapCommands, commandMatches };

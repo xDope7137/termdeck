@@ -585,9 +585,6 @@ module.exports = {
   tableExcerpt,
   readTableKey,
   readArrayTables,
-  parseHeader,
-  parseKeyLine,
   splitPath,
   tables: (text) => tables(splitLines(text).seen),
-  TomlEditError,
 };

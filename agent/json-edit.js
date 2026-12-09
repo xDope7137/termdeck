@@ -216,4 +216,4 @@ function getPath(text, path) {
   return v;
 }
 
-module.exports = { setPath, deletePath, getPath, JsonEditError };
+module.exports = { setPath, deletePath, getPath };

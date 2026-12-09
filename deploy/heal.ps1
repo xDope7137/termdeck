@@ -6,6 +6,11 @@
 #   iwr https://termdeck.io/heal.ps1 | iex
 $ErrorActionPreference = "Stop"
 $Master = "https://termdeck.io"
+# Run from the npm package (`npx termdeck-agent repair`) TERMDECK_AGENT_SOURCE is the
+# package root and the uninstall and install come from its install\ folder instead of
+# the master (install.ps1 explains the mode).
+$Src = $env:TERMDECK_AGENT_SOURCE
+if ($Src -and $env:TERMDECK_MASTER_URL) { $Master = $env:TERMDECK_MASTER_URL }
 $Attempts = 3
 # Env seam so a test can exercise the retry loop without three real pauses.
 $RetrySecs = if ($env:TERMDECK_HEAL_RETRY_SECS) { [int]$env:TERMDECK_HEAL_RETRY_SECS } else { 5 }
@@ -34,7 +39,11 @@ Write-Host "==> Found this machine's token — reusing it, the machine keeps its
 Write-Host "==> Removing the old agent ..." -ForegroundColor Cyan
 # Never fatal: the reason you are running this may be that the old install is already
 # broken. Whatever survives, the reinstall below overwrites.
-try { iwr -UseBasicParsing "$Master/uninstall.ps1" | iex } catch {}
+if ($Src) {
+  try { Get-Content -Raw -Encoding UTF8 (Join-Path $Src "install\uninstall.ps1") | iex } catch {}
+} else {
+  try { iwr -UseBasicParsing "$Master/uninstall.ps1" | iex } catch {}
+}
 
 $env:TERMDECK_AGENT_TOKEN = $Token
 $env:TERMDECK_NO_PROMPT = "1"
@@ -42,7 +51,8 @@ $ok = $false
 for ($n = 1; $n -le $Attempts; $n++) {
   Write-Host "==> Installing a fresh agent (attempt $n of $Attempts) ..." -ForegroundColor Cyan
   try {
-    iwr -UseBasicParsing "$Master/install.ps1" | iex
+    if ($Src) { Get-Content -Raw -Encoding UTF8 (Join-Path $Src "install\install.ps1") | iex }
+    else { iwr -UseBasicParsing "$Master/install.ps1" | iex }
     $ok = $true
     break
   } catch {

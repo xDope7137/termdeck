@@ -1,0 +1,43 @@
+{
+  "name": "termdeck-agent",
+  "version": "1.1.984",
+  "description": "Connect a machine to Termdeck, the web UI for Claude Code, Codex and Grok CLI sessions. Installs, repairs and checks the Termdeck agent on macOS, Linux and Windows.",
+  "keywords": [
+    "termdeck",
+    "claude-code",
+    "claude",
+    "codex",
+    "grok",
+    "coding-agent",
+    "ai-agent",
+    "cli",
+    "remote",
+    "web-ui",
+    "agent",
+    "developer-tools"
+  ],
+  "homepage": "https://termdeck.io",
+  "bugs": {
+    "url": "https://termdeck.io/docs/troubleshooting"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xDope7137/termdeck.git",
+    "directory": "packages/termdeck-agent"
+  },
+  "license": "MIT",
+  "author": "Termdeck LLC (https://termdeck.io)",
+  "bin": {
+    "termdeck-agent": "bin/termdeck-agent.js"
+  },
+  "files": [
+    "bin/",
+    "agent/",
+    "install/",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  }
+}

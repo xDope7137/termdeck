@@ -1,0 +1,58 @@
+# Copied to .github/workflows/publish-npm.yml in the public repo by
+# scripts/sync-public-repo.mjs. Edit it here, in the private repo.
+#
+# Publishes termdeck-agent to npm from this repo, with provenance, whenever the agent
+# or its scripts change on main and that version is not on npm yet. npm then shows
+# which commit and workflow built the tarball, so the code people install is the code
+# they can read here.
+#
+# Auth: npm trusted publishing (OIDC, no token stored). One-time setup on npmjs.com,
+# package termdeck-agent, Settings, Trusted publisher: GitHub Actions, repository
+# xDope7137/termdeck, workflow publish-npm.yml. An NPM_TOKEN secret also works.
+name: Publish termdeck-agent to npm
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'agent/**'
+      - 'install.sh'
+      - 'install.ps1'
+      - 'deploy/**'
+      - 'packages/termdeck-agent/**'
+      - '.github/workflows/publish-npm.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: 'https://registry.npmjs.org'
+      # Trusted publishing needs npm 11.5.1 or newer.
+      - run: npm install -g npm@latest
+      - name: Build the package from this commit
+        run: node packages/termdeck-agent/build.mjs
+      - name: Smoke test
+        working-directory: packages/termdeck-agent
+        run: |
+          node bin/termdeck-agent.js --version
+          npm pack --dry-run
+      - name: Publish unless this version is already on npm
+        working-directory: packages/termdeck-agent
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          V=$(node -p "require('./package.json').version")
+          if npm view "termdeck-agent@$V" version >/dev/null 2>&1; then
+            echo "termdeck-agent@$V is already on npm"
+            exit 0
+          fi
+          npm publish --provenance --access public

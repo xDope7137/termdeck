@@ -31,6 +31,13 @@ if (-not $isAdmin) {
   Write-Host "==> Re-launching elevated (needed to remove the scheduled task) — approve the UAC prompt..." -ForegroundColor Yellow
   $master = "https://termdeck.io"
   $relaunch = "iwr $master/uninstall.ps1 -UseBasicParsing | iex"
+  if ($env:TERMDECK_AGENT_SOURCE) {
+    # From the npm package: the same script out of its install\ folder. The elevated
+    # child does not inherit this environment, hence the path in the command, quotes
+    # doubled (see install.ps1).
+    $q = $env:TERMDECK_AGENT_SOURCE.Replace("'", "''")
+    $relaunch = "`$env:TERMDECK_AGENT_SOURCE='$q'; Get-Content -Raw -Encoding UTF8 '$q\install\uninstall.ps1' | iex"
+  }
   # -Wait, so a caller (heal.ps1) learns what actually happened instead of being
   # told "done" while the elevated child is still deciding.
   $p = Start-Process powershell -Verb RunAs -PassThru -Wait -ArgumentList "-NoProfile", "-Command", $relaunch

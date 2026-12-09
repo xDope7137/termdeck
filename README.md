@@ -104,8 +104,19 @@ Two minutes, and no inbound port on your machine.
 **1.** Sign up at [termdeck.io/signup](https://termdeck.io/signup?ref=github) with GitHub, or email and password,
 and start the 14-day trial.
 
-**2.** Add a machine (Settings, then Machines and accounts). You get a one-liner carrying that
-machine's token:
+**2.** Add a machine (Settings, then Machines and accounts). You get one command carrying that
+machine's token, the same on every platform ([termdeck-agent](https://www.npmjs.com/package/termdeck-agent)):
+
+```bash
+npx -y termdeck-agent@latest install --token agt_…
+```
+
+In PowerShell, type `npx.cmd` instead of `npx`. The package holds the whole agent, is built from this
+repo by [its publish workflow](.github/workflows/publish-npm.yml) with npm provenance, and checks
+every agent file against the signed release before installing. `status`, `logs`, `repair` and
+`uninstall` cover the rest of the agent's life.
+
+No npm on the path? The same installer as a one-liner, downloading from termdeck.io:
 
 ```bash
 curl -fsSL https://termdeck.io/install.sh | TERMDECK_AGENT_TOKEN=agt_… sh
@@ -114,14 +125,6 @@ curl -fsSL https://termdeck.io/install.sh | TERMDECK_AGENT_TOKEN=agt_… sh
 ```powershell
 $env:TERMDECK_AGENT_TOKEN="agt_…"; iwr https://termdeck.io/install.ps1 | iex
 ```
-
-Or with npm, the same install on any platform ([termdeck-agent](https://www.npmjs.com/package/termdeck-agent)):
-
-```bash
-npx termdeck-agent install --token agt_…
-```
-
-`npx termdeck-agent status`, `logs`, `repair` and `uninstall` cover the rest of the agent's life.
 
 **3.** Add a project folder. Its sessions are already there.
 
@@ -264,8 +267,9 @@ billing) is not open source.
 
 ```
 agent/                 the thin agent: root-confined capabilities, self-update, log redaction
-install.sh / .ps1      the one-liners the dashboard hands you, as termdeck.io serves them
+install.sh / .ps1      the installers (npm runs them from its package; the one-liners fetch them)
 deploy/                systemd / launchd / schtasks units, heal + uninstall scripts
+packages/termdeck-agent  the npm package: CLI, build script; the agent is bundled at publish
 docs/ARCHITECTURE.md   how the pieces fit
 docs/INVARIANTS.md     51 load-bearing rules and the failure behind each one
 ```
@@ -278,8 +282,10 @@ disk primitives) are shared with the master, which runs the same modules: one co
 because two copies of a transcript parser drift and a drifted parser renders a chat differently
 depending on which side read it.
 
-Every release is signed offline ([`agent/update-signature.js`](agent/update-signature.js)), and an
-installed agent takes an update only when the signature and every file hash check out.
+Every release is signed offline ([`agent/update-signature.js`](agent/update-signature.js),
+manifest in [`agent/update-signature.json`](agent/update-signature.json)). An installed agent takes
+an update only when the signature and every file hash check out, and the npm install runs the same
+check on the bundled files before it copies them.
 
 <br />
 

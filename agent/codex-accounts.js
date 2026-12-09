@@ -124,12 +124,6 @@ function codexInstalled() {
   }
   return Boolean(resolvedCodexExe());
 }
-// Same npm-shim rule as lib/accounts.js: Node won't spawn a .cmd without a
-// shell, and cmd.exe joins argv unquoted so the path is pre-quoted. Every arg
-// this module passes is a literal.
-// Functions, not constants: the codex binary is late-bound now.
-const winShim = () => process.platform === 'win32' && /\.(cmd|bat)$/i.test(codexExe());
-const shimOpts = () => (winShim() ? { shell: true } : {});
 // Whether this box can be driven through a sign-in from the dashboard at all —
 // same shape and same reasons as lib/accounts.js signInSupport.
 function signInSupport() {
@@ -869,7 +863,6 @@ module.exports = {
   signInSupport,
   setCodexExe,
   setCodexNative,
-  statusFromAccountRead,
 };
 
 // ponytail self-check: node lib/codex-accounts.js — pins the pure predicates

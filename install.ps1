@@ -4,6 +4,13 @@
 #   $env:TERMDECK_AGENT_TOKEN="agt_..."; iwr https://termdeck.io/install.ps1 | iex
 $ErrorActionPreference = "Stop"
 $Master = "https://termdeck.io"
+# The npm package (`npx termdeck-agent install`) runs this same script from its own
+# tarball with TERMDECK_AGENT_SOURCE pointing at the package root: the agent's files
+# are then copied from $Src\agent (published to npm with provenance from the public
+# repo) instead of downloaded. `--master` arrives as TERMDECK_MASTER_URL, honoured only
+# in that mode so a stray env var cannot redirect a plain iwr install.
+$Src = $env:TERMDECK_AGENT_SOURCE
+if ($Src -and $env:TERMDECK_MASTER_URL) { $Master = $env:TERMDECK_MASTER_URL }
 
 Write-Host ""
 Write-Host "  Termdeck Agent Installer" -ForegroundColor Cyan
@@ -26,12 +33,25 @@ if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
 # names a DELETED file at your peril — Invoke-WebRequest THROWS on the 404 and aborts the
 # install partway, which is how the removed worktrees.js/context-doc.js would have broken
 # every fallback install. tests/agent-manifest.mjs pins this list to AGENT_FILES.
-try { $Files = (Invoke-WebRequest -UseBasicParsing "$Master/download/agent/manifest.json").Content | ConvertFrom-Json } catch { $Files = $null }
+if ($Src) {
+  $Manifest = Join-Path $Src "agent\manifest.json"
+  if (-not (Test-Path $Manifest)) { throw "$Manifest is missing: the termdeck-agent package is incomplete." }
+  $Files = Get-Content -Raw -Encoding UTF8 $Manifest | ConvertFrom-Json
+} else {
+  try { $Files = (Invoke-WebRequest -UseBasicParsing "$Master/download/agent/manifest.json").Content | ConvertFrom-Json } catch { $Files = $null }
+}
 if (-not $Files) { $Files = @("agent.js","capabilities.js","agent-protocol.js","proc-tree.js","log.js","persistence.js","win-launcher.js","limits.js","usage.js","which.js","diff.js","mcp-config.js","accounts.js","codex-accounts.js","session-title.js","recap-due.js","tail-read.js","checkpoints.js","index-head.js","session-index.js","session-settings.js","session-head.js","transcript.js","claude-data.js","pool.js","project-files.js","prompt-history.js","machine-config.js","command-catalog.js","usage-behaviour.js","codex-attachment.js","upload-types.js","engine-events.js","claude-events.js","codex-events.js","codex-rpc.js","codex-turn.js","codex-harness.js","grok-events.js","engine-runs.js","live-output.js","instance-lock.js","update-signature.js","engine-install.js","extensions.js","extensions-claude.js","extensions-codex.js","extensions-grok.js","extensions-redact.js","toml-edit.js","json-edit.js","endpoints.js","package.json") }
 
 # heal.ps1 drives this unattended — a repair that stops to ask is one nobody finishes.
 $readCode = if ($env:TERMDECK_NO_PROMPT) { "n" } else { Read-Host "Read the agent source before installing? [y/N]" }
-if ($readCode -match '^[Yy]') {
+if ($readCode -match '^[Yy]' -and $Src) {
+  # The files are already on disk, so point at them rather than dump 50 of them.
+  Write-Host "`nThe agent's files are in $Src\agent and this script is $Src\install\install.ps1."
+  Write-Host "They are the files in https://github.com/xDope7137/termdeck, published to npm with provenance."
+  Write-Host "Check it with: npm view termdeck-agent dist.attestations"
+  $cont = Read-Host "`nContinue with install? [Y/n]"
+  if ($cont -match '^[Nn]') { return }
+} elseif ($readCode -match '^[Yy]') {
   foreach ($f in @("install.ps1") + $Files) {
     $url = if ($f -eq "install.ps1") { "$Master/install.ps1" } else { "$Master/download/agent/$f" }
     Write-Host "`n--- $f ($url) ---" -ForegroundColor Cyan
@@ -46,6 +66,14 @@ if (-not $isAdmin) {
   Write-Host "==> Re-launching elevated (needed to register the logon task) — approve the UAC prompt..." -ForegroundColor Yellow
   # Carry the unattended flag across the UAC boundary too, or the elevated child stops to ask.
   $relaunch = "`$env:TERMDECK_AGENT_TOKEN='$($env:TERMDECK_AGENT_TOKEN)'; `$env:TERMDECK_NO_PROMPT='$($env:TERMDECK_NO_PROMPT)'; iwr $Master/install.ps1 -UseBasicParsing | iex"
+  if ($Src) {
+    # The elevated child does not inherit this environment, so the package path and
+    # master travel in the command. Read with Get-Content | iex, not run as a file, so
+    # an execution policy of Restricted cannot stop it and it behaves exactly like iwr | iex.
+    # A path can hold a quote (C:\Users\O'Neil); doubled, it stays inside the string.
+    $q = $Src.Replace("'", "''")
+    $relaunch = "`$env:TERMDECK_AGENT_TOKEN='$($env:TERMDECK_AGENT_TOKEN)'; `$env:TERMDECK_NO_PROMPT='$($env:TERMDECK_NO_PROMPT)'; `$env:TERMDECK_AGENT_SOURCE='$q'; `$env:TERMDECK_MASTER_URL='$Master'; Get-Content -Raw -Encoding UTF8 '$q\install\install.ps1' | iex"
+  }
   # -Wait and a checked exit code, because the install this launches is the whole
   # install. Without them the parent returned instantly and successfully whatever
   # the child did — a denied UAC prompt, a failed npm, a 404 on one file — and
@@ -63,9 +91,16 @@ if (-not $isAdmin) {
 $Dir = Join-Path $env:USERPROFILE ".termdeck\agent"
 New-Item -ItemType Directory -Force -Path $Dir | Out-Null
 
-Write-Host "==> Downloading the agent from $Master ..." -ForegroundColor Cyan
-foreach ($f in $Files) {
-  Invoke-WebRequest -UseBasicParsing "$Master/download/agent/$f" -OutFile (Join-Path $Dir $f)
+if ($Src) {
+  Write-Host "==> Copying the agent from the termdeck-agent package ..." -ForegroundColor Cyan
+  foreach ($f in $Files) {
+    Copy-Item -Force (Join-Path $Src "agent\$f") (Join-Path $Dir $f)
+  }
+} else {
+  Write-Host "==> Downloading the agent from $Master ..." -ForegroundColor Cyan
+  foreach ($f in $Files) {
+    Invoke-WebRequest -UseBasicParsing "$Master/download/agent/$f" -OutFile (Join-Path $Dir $f)
+  }
 }
 
 Write-Host "==> Installing dependencies (ws, chokidar) ..." -ForegroundColor Cyan

@@ -87,4 +87,4 @@ async function handle(op, payload, ctx) {
   return impl.toggle(ectx, projects, req);
 }
 
-module.exports = { handle, readonlyFrom, cleanProjects };
+module.exports = { handle, readonlyFrom };

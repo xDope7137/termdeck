@@ -582,6 +582,5 @@ module.exports = {
   shellCommand,
   defaultDecisions,
   usageEvent,
-  workerName,
   createCodexTurn,
 };

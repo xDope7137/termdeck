@@ -970,7 +970,7 @@ function invalidateClaudeCache() {
   accountCache.clear();
 }
 
-module.exports = { getLimits, getClaudeLimits, claudeUsageForToken, accountsUsage, codexAccountsUsage, normalizeClaude, planLabel, normalizeCodex, normalizeGrok, consumeResetCredit, invalidateClaudeCache, invalidateCodexCache, setCodexExe, setCodexNative, getCodexLimits, mergeRateLimitsUpdate };
+module.exports = { getLimits, getClaudeLimits, claudeUsageForToken, accountsUsage, codexAccountsUsage, normalizeClaude, planLabel, normalizeCodex, normalizeGrok, consumeResetCredit, invalidateClaudeCache, invalidateCodexCache, setCodexExe, setCodexNative, getCodexLimits };
 
 // ponytail self-check: node agent/limits.js — asserts the parser without network.
 if (require.main === module) {

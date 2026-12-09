@@ -4,6 +4,18 @@ Termdeck ships continuously: 1,110 production deploys in the first 146 days. Thi
 curated version: the changes a user would notice, newest first. Agents self-update, so
 anything marked *(agent)* reaches connected machines on its own.
 
+## termdeck-agent 1.1.984 on npm · 2026-12-09
+
+Agent release: **0.1.984** (unchanged, the one termdeck.io serves).
+
+- **Install from npm, built in the open**. `npx -y termdeck-agent@latest install --token agt_…`
+  (`npx.cmd` in PowerShell) now carries the whole agent and its installers inside the package,
+  so nothing but the agent's two npm dependencies is downloaded. The package is built from this
+  repo by `.github/workflows/publish-npm.yml` and published with npm provenance.
+- **Checked before it installs**. The CLI verifies every bundled agent file against the signed
+  release in `agent/update-signature.json` and refuses on any mismatch.
+- **The one-liners stay** for machines without npm, and fetch the same installers from termdeck.io.
+
 ## 0.1.1588 · 2026-11-27
 
 Agent release: **0.1.980**.

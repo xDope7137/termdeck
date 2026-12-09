@@ -255,4 +255,4 @@ async function listWorktrees(cwd) {
 // parseNumstat is exported for lib/git-checkpoint.js, which reads the same
 // `--numstat` output between two checkpoint commits. ONE parser: a second copy
 // would drift on the binary-file `-` case, which is the only interesting one.
-module.exports = { collectDiff, repoRoot, readBranch, listWorktrees, parseWorktreeList, parseNumstat };
+module.exports = { collectDiff, repoRoot, readBranch, listWorktrees, parseWorktreeList };

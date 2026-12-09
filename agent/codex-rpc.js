@@ -298,7 +298,6 @@ function createCodexClient({
 module.exports = {
   MIN_CODEX_VERSION,
   RPC,
-  codexError,
   versionFromUserAgent,
   versionFromCli,
   meetsFloor,

@@ -717,4 +717,4 @@ async function cliVersion(ctx) {
   return r.code === 0 ? clip(String(r.stdout || '').trim().split('\n')[0], 80) : null;
 }
 
-module.exports = { list, health, toggle, cliVersion, pluginFromPath, skillConfig, rewriteToml, keySeg };
+module.exports = { list, health, toggle, cliVersion, rewriteToml, keySeg };

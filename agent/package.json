@@ -1,7 +1,7 @@
 {
   "name": "termdeck-agent",
-  "version": "0.1.980",
-  "agentFilesHash": "d1a9fae497659fb9",
+  "version": "0.1.984",
+  "agentFilesHash": "2fa4892162422f77",
   "private": true,
   "description": "Termdeck thin agent — dials the cloud master and serves root-confined capabilities.",
   "main": "agent.js",

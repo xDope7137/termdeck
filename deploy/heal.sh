@@ -7,6 +7,11 @@
 #   curl -fsSL https://termdeck.io/heal.sh | sh
 set -e
 MASTER="https://termdeck.io"
+# Run from the npm package (`npx termdeck-agent repair`) TERMDECK_AGENT_SOURCE is the
+# package root and the uninstall and install come from its install/ folder instead of
+# the master (install.sh explains the mode).
+SRC="${TERMDECK_AGENT_SOURCE:-}"
+if [ -n "$SRC" ] && [ -n "${TERMDECK_MASTER_URL:-}" ]; then MASTER="$TERMDECK_MASTER_URL"; fi
 ATTEMPTS=3
 # Env seam so a test can exercise the retry loop without waiting out three real pauses
 # (same trick as TERMDECK_WHICH_MISS_TTL_MS in lib/which.js).
@@ -53,13 +58,19 @@ echo "${CYAN}==> Found this machine's token — reusing it, the machine keeps it
 echo "${CYAN}==> Removing the old agent ...${RESET}"
 # Never fatal: the whole reason you are running this may be that the old install is
 # already broken. Whatever is left, the reinstall below overwrites.
-curl -fsSL "$MASTER/uninstall.sh" | sh >/dev/null 2>&1 || true
+if [ -n "$SRC" ]; then
+  sh "$SRC/install/uninstall.sh" >/dev/null 2>&1 || true
+else
+  curl -fsSL "$MASTER/uninstall.sh" | sh >/dev/null 2>&1 || true
+fi
 
 n=1
 OK=""
 while [ "$n" -le "$ATTEMPTS" ]; do
   echo "${CYAN}==> Installing a fresh agent (attempt $n of $ATTEMPTS) ...${RESET}"
-  if curl -fsSL "$MASTER/install.sh" | TERMDECK_AGENT_TOKEN="$TOKEN" TERMDECK_NO_PROMPT=1 sh; then
+  if [ -n "$SRC" ]; then
+    if TERMDECK_AGENT_TOKEN="$TOKEN" TERMDECK_NO_PROMPT=1 sh "$SRC/install/install.sh"; then OK=1; break; fi
+  elif curl -fsSL "$MASTER/install.sh" | TERMDECK_AGENT_TOKEN="$TOKEN" TERMDECK_NO_PROMPT=1 sh; then
     OK=1
     break
   fi

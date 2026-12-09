@@ -736,4 +736,4 @@ function createCodexHarness(opts = {}) {
   };
 }
 
-module.exports = { createCodexHarness, DEFAULTS, MODES, WATCH_METHODS, OP_NAMES, ALL_SOURCE_KINDS };
+module.exports = { createCodexHarness, DEFAULTS, MODES };

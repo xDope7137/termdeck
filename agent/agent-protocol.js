@@ -231,6 +231,18 @@ const TABLE = [
     codes: ['AGENT_OUTDATED', 'NO_CWD', 'HIDDEN_BLOCKED', 'DENIED', 'FILES_FAILED'],
     note: "read-only browsing of a chat's project folder, by relative path only",
   },
+  // A whole file, for a download: open it (the same gates as a read), then one piece
+  // per request, then close. Pulled rather than pushed, so the master's own client is
+  // the flow control and cancelling is not asking again. A piece may take a minute:
+  // it is 256 KB and some uplinks are that slow.
+  {
+    name: 'projectDownload',
+    ops: ['open', 'read', 'close'],
+    opTimeoutMs: { read: 60_000 },
+    bytes: ['data'],
+    codes: ['AGENT_OUTDATED', 'NO_CWD', 'HIDDEN_BLOCKED', 'DENIED', 'FILES_FAILED', 'BUSY', 'NO_DOWNLOAD', 'BAD_OFFSET'],
+    note: "one whole file of a chat's project folder, in pieces, off a handle the agent holds",
+  },
   // `@` search. Its own frame rather than a projectFiles op: that row defaults to
   // `list`, so an older agent would answer a search with a listing. Here it refuses.
   {

@@ -5,6 +5,14 @@
 #   curl -fsSL https://termdeck.io/install.sh | TERMDECK_AGENT_TOKEN=agt_... sh
 set -e
 MASTER="https://termdeck.io"
+# The npm package (`npx termdeck-agent install`) runs this same script from its own
+# tarball with TERMDECK_AGENT_SOURCE pointing at the package root. Then the agent's
+# files are copied from SRC/agent, which npm published with provenance from the public
+# repo, and nothing but the two npm deps is downloaded. `--master` reaches here as
+# TERMDECK_MASTER_URL, honoured only in that mode so a stray env var cannot redirect a
+# plain curl install.
+SRC="${TERMDECK_AGENT_SOURCE:-}"
+if [ -n "$SRC" ] && [ -n "${TERMDECK_MASTER_URL:-}" ]; then MASTER="$TERMDECK_MASTER_URL"; fi
 
 if [ -t 1 ]; then
   BOLD=$(printf '\033[1m'); CYAN=$(printf '\033[36m'); YELLOW=$(printf '\033[33m')
@@ -25,7 +33,7 @@ if [ -z "$TERMDECK_AGENT_TOKEN" ]; then
 fi
 command -v node >/dev/null 2>&1 || { echo "${RED}Node.js 18+ is required — install from https://nodejs.org/en/download and re-run.${RESET}" >&2; exit 1; }
 command -v npm  >/dev/null 2>&1 || { echo "${RED}npm is required (ships with Node.js) — https://nodejs.org${RESET}" >&2; exit 1; }
-command -v curl >/dev/null 2>&1 || { echo "${RED}curl is required.${RESET}" >&2; exit 1; }
+[ -n "$SRC" ] || command -v curl >/dev/null 2>&1 || { echo "${RED}curl is required.${RESET}" >&2; exit 1; }
 
 # Ask the master which files the agent needs, rather than hardcoding — a stale list here
 # fetches a new capabilities.js without its new deps (e.g. project-files.js) and the agent
@@ -33,7 +41,12 @@ command -v curl >/dev/null 2>&1 || { echo "${RED}curl is required.${RESET}" >&2;
 # it names a DELETED file at your peril — `set -e` plus curl's -f abort the whole install on
 # the 404, partway through, which is how the removed worktrees.js/context-doc.js would have
 # broken every fallback install. tests/agent-manifest.mjs pins this list to AGENT_FILES.
-FILES=$(curl -fsSL "$MASTER/download/agent/manifest.json" 2>/dev/null | tr -d '[]"[:space:]' | tr ',' ' ')
+if [ -n "$SRC" ]; then
+  [ -f "$SRC/agent/manifest.json" ] || { echo "${RED}$SRC/agent/manifest.json is missing: the termdeck-agent package is incomplete.${RESET}" >&2; exit 1; }
+  FILES=$(tr -d '[]"[:space:]' < "$SRC/agent/manifest.json" | tr ',' ' ')
+else
+  FILES=$(curl -fsSL "$MASTER/download/agent/manifest.json" 2>/dev/null | tr -d '[]"[:space:]' | tr ',' ' ')
+fi
 [ -n "$FILES" ] || FILES="agent.js capabilities.js agent-protocol.js proc-tree.js log.js persistence.js win-launcher.js limits.js usage.js which.js diff.js mcp-config.js accounts.js codex-accounts.js session-title.js recap-due.js tail-read.js checkpoints.js index-head.js session-index.js session-settings.js session-head.js transcript.js claude-data.js pool.js project-files.js prompt-history.js machine-config.js command-catalog.js usage-behaviour.js codex-attachment.js upload-types.js engine-events.js claude-events.js codex-events.js codex-rpc.js codex-turn.js codex-harness.js grok-events.js engine-runs.js live-output.js instance-lock.js update-signature.js engine-install.js extensions.js extensions-claude.js extensions-codex.js extensions-grok.js extensions-redact.js toml-edit.js json-edit.js endpoints.js package.json"
 
 # heal.sh drives this unattended (TERMDECK_NO_PROMPT=1) — a repair that stops to ask
@@ -58,6 +71,17 @@ else
 fi
 case "$READ_CODE" in
   [Yy]*)
+    if [ -n "$SRC" ]; then
+      # A 50-file dump is unreadable in a terminal, and here the files are already on
+      # disk, so point at them instead.
+      echo ""
+      echo "The agent's files are in ${BOLD}$SRC/agent${RESET} and this script is $SRC/install/install.sh."
+      echo "They are the files in https://github.com/xDope7137/termdeck, published to npm with provenance."
+      echo "Check it with: npm view termdeck-agent dist.attestations"
+      printf "\nContinue with install? [Y/n] "
+      read -r CONT < /dev/tty 2>/dev/null || CONT="y"
+      case "$CONT" in [Nn]*) exit 0 ;; esac
+    else
     for f in install.sh $FILES; do
       if [ "$f" = "install.sh" ]; then url="$MASTER/install.sh"; else url="$MASTER/download/agent/$f"; fi
       echo ""
@@ -67,6 +91,7 @@ case "$READ_CODE" in
     printf "\nContinue with install? [Y/n] "
     read -r CONT < /dev/tty 2>/dev/null || CONT="y"
     case "$CONT" in [Nn]*) exit 0 ;; esac
+    fi
     ;;
 esac
 
@@ -75,10 +100,17 @@ DIR="$HOME_DIR/agent"
 ENVFILE="$HOME_DIR/agent.env"
 mkdir -p "$DIR"
 
-echo "${CYAN}==> Downloading the agent from $MASTER ...${RESET}"
-for f in $FILES; do
-  curl -fsSL "$MASTER/download/agent/$f" -o "$DIR/$f"
-done
+if [ -n "$SRC" ]; then
+  echo "${CYAN}==> Copying the agent from the termdeck-agent package ...${RESET}"
+  for f in $FILES; do
+    cp "$SRC/agent/$f" "$DIR/$f"
+  done
+else
+  echo "${CYAN}==> Downloading the agent from $MASTER ...${RESET}"
+  for f in $FILES; do
+    curl -fsSL "$MASTER/download/agent/$f" -o "$DIR/$f"
+  done
+fi
 
 echo "${CYAN}==> Installing dependencies (ws, chokidar) ...${RESET}"
 ( cd "$DIR" && npm install --omit=dev --no-audit --no-fund --silent )

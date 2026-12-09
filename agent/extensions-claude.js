@@ -662,5 +662,5 @@ async function cliVersion(ctx) {
 
 module.exports = {
   list, health, toggle, cliVersion,
-  parseMcpList, mcpjsonState, rewriteJson, managedMcpPath,
+  parseMcpList, managedMcpPath,
 };

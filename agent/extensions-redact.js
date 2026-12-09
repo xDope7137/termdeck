@@ -184,4 +184,4 @@ function redactToml(text) {
   return t.length > MAX_RAW ? `${t.slice(0, MAX_RAW)}\n…` : t;
 }
 
-module.exports = { redactValue, rawJson, redactToml, redactUrl, redactDetail, secretKey, R };
+module.exports = { redactValue, rawJson, redactToml, redactUrl, redactDetail, R };

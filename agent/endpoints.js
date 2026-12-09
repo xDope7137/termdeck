@@ -305,7 +305,7 @@ async function measure(origins, toHttp, { deadlineMs = 0, ...opts } = {}) {
 }
 
 module.exports = {
-  HEARTBEAT_MS, RTT_HIGH_MS, PROBE_TIMEOUT_MS, DIAL_FAIL_LIMIT, ROUTE_EVERY_MS, ROUTE_CONFIRM_MS, ROUTE_START_MS,
-  RESTART_WINDOW_MS, RESTART_STEP_MS, RESTART_STEP_MAX_MS, RESTART_JITTER_MS,
+  HEARTBEAT_MS, PROBE_TIMEOUT_MS, ROUTE_EVERY_MS, ROUTE_CONFIRM_MS, ROUTE_START_MS,
+  RESTART_WINDOW_MS, RESTART_STEP_MAX_MS, RESTART_JITTER_MS,
   endpointList, dialFailedOnPath, stillRestarting, RestartWindow, LinkHealth, Endpoints, Reroute, ranked, better, timed, probe, latency, measure,
 };

@@ -333,4 +333,4 @@ function createInstaller({ spawnFn = spawn, npm = npmCommand, shim = null, onIns
   return { start, status };
 }
 
-module.exports = { PACKAGES, REPLACES, binDirs, npmPrefix, widenPath, usableDirs, shellDirs, runningDirs, createFinder, npmCommand, createInstaller, permissionDenied };
+module.exports = { PACKAGES, REPLACES, binDirs, widenPath, usableDirs, shellDirs, createFinder, createInstaller };
