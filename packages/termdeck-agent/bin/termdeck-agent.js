@@ -138,10 +138,10 @@ async function runScript(name, master, env, masterGiven) {
     const file = path.join(PKG_ROOT, 'install', `${name}.${process.platform === 'win32' ? 'ps1' : 'sh'}`);
     if (!fs.existsSync(file)) fail(`${file} is missing from this package. Reinstall with npx termdeck-agent@latest.`);
     if (process.platform === 'win32') {
-      // Get-Content | iex, not -File: the scripts are written to run under iex (they
-      // throw rather than exit), and it keeps a Restricted execution policy out of it.
-      const q = file.replace(/'/g, "''");
-      const child = spawn('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', `Get-Content -Raw -Encoding UTF8 '${q}' | iex`], { stdio: 'inherit', env });
+      // -File, not `Get-Content | iex`: Defender's AMSI model flags the installer as a
+      // TrojanDownloader when it is fed through iex (scripts/defender-scan.sh). The
+      // scripts throw rather than exit, which -File turns into exit code 1.
+      const child = spawn('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', file], { stdio: 'inherit', env });
       return waitFor(child);
     }
     return waitFor(spawn('sh', [file], { stdio: 'inherit', env }));

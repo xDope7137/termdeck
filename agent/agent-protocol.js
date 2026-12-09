@@ -343,9 +343,10 @@ const TABLE = [
   {
     name: 'antigravityLogin',
     timeoutMs: 15_000,
-    ops: ['login', 'loginStatus', 'loginCode', 'loginCancel'],
+    ops: ['login', 'loginStatus', 'loginCode', 'loginCancel', 'list', 'usage', 'save', 'preflight', 'switch', 'remove'],
+    opTimeoutMs: { usage: 30_000 },
     codes: ['AGENT_OUTDATED'],
-    note: "signing this box's agy in to Google: `agy acp --login`, its link and the pasted code",
+    note: "signing this box's agy in to Google (`agy acp --login`, its link and the pasted code) and which saved Google login it uses",
   },
 
   // -- engine runs ----------------------------------------------------------

@@ -3374,16 +3374,33 @@ function makeCapabilities(send, opts = {}) {
   defineOp('antigravityLogin', async (m) => {
     if (!agyLoginLib) throw fail('agent is out of date (antigravity sign-in missing). Update the agent', 'AGENT_OUTDATED');
     const payload = m.payload && typeof m.payload === 'object' ? m.payload : {};
+    // A new login is only read by a fresh agy child, and the last chat's verdict
+    // ("not signed in") must not outlive it. Same after a switch.
+    const fresh = () => {
+      try { require('./limits').invalidateAntigravityCache(); } catch {}
+      if (runs && typeof runs.recycle === 'function') { try { Promise.resolve(runs.recycle('antigravity')).catch(() => {}); } catch {} }
+    };
+    agyLoginLib.setHooks({ onSignedIn: fresh, accountChanged: fresh });
     if (m.op === 'login') {
-      // A new login is only read by a fresh agy child, and the last chat's verdict
-      // ("not signed in") must not outlive it.
-      agyLoginLib.setHooks({ onSignedIn: () => {
-        try { require('./limits').invalidateAntigravityCache(); } catch {}
-        if (runs && typeof runs.recycle === 'function') { try { Promise.resolve(runs.recycle('antigravity')).catch(() => {}); } catch {} }
-      } });
       agyLoginLib.startLogin();
       return { data: { started: true } };
     }
+    // Saved accounts. An agent from before them has no listAccounts and says so.
+    if (['list', 'usage', 'save', 'preflight', 'switch', 'remove'].includes(m.op) && typeof agyLoginLib.listAccounts !== 'function') {
+      throw fail('agent is out of date (Antigravity accounts missing). Update the agent', 'AGENT_OUTDATED');
+    }
+    if (m.op === 'list') return { data: agyLoginLib.listAccounts() };
+    if (m.op === 'usage') return { data: await limitsMod().antigravityAccountsUsage(agyLoginLib) };
+    if (m.op === 'save') return { data: agyLoginLib.saveCurrentAccount() };
+    if (m.op === 'preflight') return { data: agyLoginLib.preflightSwitch(String(payload.orgId || ''), { busy: payload.busy }) };
+    if (m.op === 'switch') {
+      try {
+        return { data: await agyLoginLib.switchAccount(String(payload.orgId || ''), { busy: payload.busy }) };
+      } catch (e) {
+        throw fail(e.message, null, { checks: e.checks || null });
+      }
+    }
+    if (m.op === 'remove') return { data: { removed: agyLoginLib.removeAccount(String(payload.orgId || '')) } };
     if (m.op === 'loginStatus') return { data: agyLoginLib.loginStatus() };
     if (m.op === 'loginCode') return { data: agyLoginLib.submitLoginCode(String(payload.code || '')) };
     if (m.op === 'loginCancel') return { data: { cancelled: agyLoginLib.cancelLogin() } };
@@ -3452,7 +3469,11 @@ function makeCapabilities(send, opts = {}) {
     // call. The CLI's self-update renames the binary under a running `agy acp` and
     // breaks every session started after it, so it is off for our children; the
     // owner's own `agy` in a terminal still updates.
-    if (engine === 'antigravity') return { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' };
+    // Saved accounts put agy on its token file (lib/antigravity-login.js agyEnv).
+    if (engine === 'antigravity') {
+      const env = { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' };
+      return agyLoginLib && agyLoginLib.agyEnv ? agyLoginLib.agyEnv(env) : env;
+    }
     return process.env;
   }
 

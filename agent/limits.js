@@ -1080,9 +1080,18 @@ function parseAgyUsageOutput(text) {
   return null;
 }
 
-function readAntigravityUsage(exe, { spawnFn = spawn, timeoutMs = AGY_TIMEOUT_MS } = {}) {
+// The file-store switch for every agy started here (lib/antigravity-login.js
+// agyEnv). Absent on an install that predates it, where nothing is opted in.
+function agyBaseEnv(base) {
+  try { return require('./antigravity-login').agyEnv(base); } catch { return { ...base }; }
+}
+
+function readAntigravityUsage(exe, { spawnFn = spawn, timeoutMs = AGY_TIMEOUT_MS, home = null } = {}) {
   return new Promise((resolve) => {
-    const env = { ...process.env, BROWSER: 'termdeck-no-browser' };
+    const env = agyBaseEnv({ ...process.env, BROWSER: 'termdeck-no-browser' });
+    // A saved login read without switching: its own HOME, and the file store
+    // whatever the machine does, since that HOME holds only the file.
+    if (home) Object.assign(env, { HOME: home, USERPROFILE: home, SSH_CONNECTION: env.SSH_CONNECTION || '127.0.0.1 0 127.0.0.1 0', AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1', AGY_ACP_FORCE_FILE_STORAGE: '1', AGY_CLI_DISABLE_AUTO_UPDATE: 'true' });
     delete env.DISPLAY;
     delete env.WAYLAND_DISPLAY;
     let child;
@@ -1159,8 +1168,39 @@ async function getAntigravityLimits() {
 
 function invalidateAntigravityCache() {
   agyCache = null;
+  agyAccountCache.clear();
   agyFailAt = 0;
   agyGen += 1;
+}
+
+// Every saved Antigravity login's windows, for the accounts panel. The active one
+// is the sidebar's reading; each other one runs `agy usage` in a private HOME
+// holding a copy of its token (lib/antigravity-login.js usageHomeFor), so it is
+// read without switching and without touching the live login. Held 5 minutes
+// per account, like the sidebar's.
+const agyAccountCache = new Map(); // orgId -> { entry, at }
+async function antigravityAccountsUsage(agyLib, { read = readAntigravityUsage } = {}) {
+  const { accounts, active } = await agyLib.listAccounts();
+  const activeId = (active && active.orgId) || null;
+  const exe = currentAgyExe();
+  const usage = {};
+  const entryFrom = (data) => (data && data.limits && data.limits.length
+    ? { state: 'ok', detail: null, plan: data.plan || null, planMult: null, limits: data.limits, checkedAt: Date.now() }
+    : { state: 'unknown', detail: 'Antigravity did not report any usage windows for this login just now.', limits: [], checkedAt: Date.now() });
+  const one = async (orgId) => {
+    if (orgId === activeId) return entryFrom(await getAntigravityLimits());
+    const hit = agyAccountCache.get(orgId);
+    if (hit && Date.now() - hit.at < CACHE_MS) return hit.entry;
+    const home = exe ? agyLib.usageHomeFor(orgId) : null;
+    if (!home) return { state: 'unknown', detail: 'Antigravity is not installed on this machine.', limits: [], checkedAt: Date.now() };
+    const entry = entryFrom(normalizeAntigravity(await read(exe, { home })));
+    if (entry.state === 'ok') agyAccountCache.set(orgId, { entry, at: Date.now() });
+    return entry;
+  };
+  const ids = accounts.map((a) => a.orgId).filter(Boolean);
+  if (activeId && !ids.includes(activeId)) ids.push(activeId);
+  await Promise.all(ids.map(async (id) => { usage[id] = await one(id); }));
+  return { usage };
 }
 
 // `off`: engines switched off on this machine (features/01 phase 5), never asked.
@@ -1184,7 +1224,7 @@ function invalidateClaudeCache() {
   accountCache.clear();
 }
 
-module.exports = { getLimits, getClaudeLimits, claudeUsageForToken, accountsUsage, codexAccountsUsage, normalizeClaude, planLabel, normalizeCodex, normalizeGrok, normalizeAntigravity, consumeResetCredit, invalidateClaudeCache, invalidateCodexCache, invalidateAntigravityCache, setCodexExe, setCodexNative, getCodexLimits, setAgyExe, setAgyDir, getAntigravityLimits };
+module.exports = { getLimits, getClaudeLimits, claudeUsageForToken, accountsUsage, codexAccountsUsage, antigravityAccountsUsage, normalizeClaude, planLabel, normalizeCodex, normalizeGrok, normalizeAntigravity, consumeResetCredit, invalidateClaudeCache, invalidateCodexCache, invalidateAntigravityCache, setCodexExe, setCodexNative, getCodexLimits, setAgyExe, setAgyDir, getAntigravityLimits };
 
 // ponytail self-check: node agent/limits.js — asserts the parser without network.
 if (require.main === module) {

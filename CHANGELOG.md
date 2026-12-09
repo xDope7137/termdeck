@@ -4,6 +4,17 @@ Termdeck ships continuously: 1,110 production deploys in the first 146 days. Thi
 curated version: the changes a user would notice, newest first. Agents self-update, so
 anything marked *(agent)* reaches connected machines on its own.
 
+## 0.1.1799 · 2026-12-09
+
+Agent release: **0.1.1007** (npm `termdeck-agent` 1.1.1007).
+
+- **Several Antigravity accounts per machine** *(agent)*. Save more than one Google login in the
+  machine's Antigravity panel, add accounts, see each one's usage and switch between them, the
+  same way Claude and Codex accounts work.
+- **Windows installer passes Microsoft Defender**. Defender could block the install script as a
+  Trojan Downloader, a false alarm. The installer now runs its elevated step as a file, and
+  `npx termdeck-agent install` runs it with `-File`, so the scan comes back clean.
+
 ## 0.1.1796 · 2026-12-09
 
 Agent release: **0.1.1006** (npm `termdeck-agent` 1.1.1006).
