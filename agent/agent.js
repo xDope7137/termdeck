@@ -489,7 +489,7 @@ if (!TOKEN) { console.error('TERMDECK_AGENT_TOKEN is required'); process.exit(1)
 // capabilities.js. Refuses while a Termdeck-owned claude/codex turn is running so a live
 // session started by Termdeck isn't cut off. A terminal-held session can keep running:
 // the master passes force=true when it knows Termdeck itself does not own an active turn.
-const AGENT_FILES = ['agent.js', 'capabilities.js', 'agent-protocol.js', 'proc-tree.js', 'log.js', 'persistence.js', 'win-launcher.js', 'limits.js', 'usage.js', 'which.js', 'diff.js', 'mcp-config.js', 'accounts.js', 'codex-accounts.js', 'session-title.js', 'recap-due.js', 'tail-read.js', 'checkpoints.js', 'index-head.js', 'session-index.js', 'session-settings.js', 'session-head.js', 'transcript.js', 'claude-data.js', 'pool.js', 'project-files.js', 'prompt-history.js', 'machine-config.js', 'command-catalog.js', 'usage-behaviour.js', 'codex-attachment.js', 'upload-types.js', 'engine-events.js', 'claude-events.js', 'codex-events.js', 'codex-rpc.js', 'codex-turn.js', 'codex-harness.js', 'grok-events.js', 'engine-runs.js', 'live-output.js', 'instance-lock.js', 'update-signature.js', 'engine-install.js', 'extensions.js', 'extensions-claude.js', 'extensions-codex.js', 'extensions-grok.js', 'extensions-redact.js', 'toml-edit.js', 'json-edit.js', 'endpoints.js', 'package.json'];
+const AGENT_FILES = ['agent.js', 'capabilities.js', 'agent-protocol.js', 'proc-tree.js', 'log.js', 'persistence.js', 'win-launcher.js', 'limits.js', 'usage.js', 'which.js', 'diff.js', 'mcp-config.js', 'accounts.js', 'codex-accounts.js', 'session-title.js', 'recap-due.js', 'tail-read.js', 'checkpoints.js', 'index-head.js', 'session-index.js', 'session-settings.js', 'session-head.js', 'transcript.js', 'claude-data.js', 'pool.js', 'project-files.js', 'prompt-history.js', 'machine-config.js', 'command-catalog.js', 'usage-behaviour.js', 'codex-attachment.js', 'upload-types.js', 'engine-events.js', 'claude-events.js', 'codex-events.js', 'codex-rpc.js', 'codex-turn.js', 'codex-harness.js', 'grok-events.js', 'antigravity-events.js', 'antigravity-journal.js', 'antigravity-login.js', 'agy-checkpoints.js', 'engine-runs.js', 'live-output.js', 'instance-lock.js', 'update-signature.js', 'engine-install.js', 'extensions.js', 'extensions-claude.js', 'extensions-codex.js', 'extensions-grok.js', 'extensions-redact.js', 'toml-edit.js', 'json-edit.js', 'endpoints.js', 'package.json'];
 
 // Compile-check before anything is installed. A truncated download, an HTML error
 // page from the tunnel, a 200 with an empty body — all of them used to be written
@@ -868,6 +868,12 @@ const BACKOFF_MAX = 30_000;
 const INDEX_PEEK_MS = Number(process.env.TERMDECK_AGENT_INDEX_PEEK_MS) || 1500;
 const AUTH_BACKOFF_MS = Number(process.env.TERMDECK_AGENT_AUTH_BACKOFF_MS) || 60_000;
 const AUTH_BACKOFF_MAX = AUTH_BACKOFF_MS * 30;
+// A token refused for a whole day was removed and is not coming back (a re-added machine
+// gets a new one), so ask four times a day instead of 48. Never stop: a master that refused
+// wrongly must be able to take the machine back.
+const AUTH_STALE_AFTER_MS = AUTH_BACKOFF_MAX * 48;
+const AUTH_STALE_MAX = AUTH_BACKOFF_MAX * 12;
+let refusedSince = 0; // the first 401 of an unbroken run of them
 let backoffMax = BACKOFF_MAX;
 // Opened by a 1012, the master saying it is restarting: until it closes, redials come on a
 // short step instead of the backoff, and a dial that fails is not held against the address
@@ -994,6 +1000,7 @@ function dial() {
     // A machine that was refused and has since been re-authorised must go straight back
     // to fast reconnects, or it would keep the half-hour ceiling for the rest of its life.
     backoffMax = BACKOFF_MAX;
+    refusedSince = 0;
     lastFrameAt = Date.now();
     deadCheck = setInterval(() => {
       if (ws.readyState !== WebSocket.OPEN) return;
@@ -1019,7 +1026,7 @@ function dial() {
     // a frame, it is how the turns' events are shaped, so the master picks its Codex
     // runner off it (docs/codex-native.md, Cutover). The `codex` frame is in the
     // list either way; a legacy-pinned agent answers it NOT_NATIVE.
-    const helloCaps = () => [...protocol.opNames(), ...(caps.codexNative && caps.codexNative() ? ['codexNative'] : [])];
+    const helloCaps = () => [...protocol.opNames(), 'watchReady', ...(caps.codexNative && caps.codexNative() ? ['codexNative'] : [])];
     // `index` = the machine's session index generation after this dial's catch-up
     // walk (features/04 phase 8), so a master already holding that generation
     // rebuilds nothing. The walk started with the dial and ran under the
@@ -1029,7 +1036,7 @@ function dial() {
     Promise.race([indexPeek, new Promise((r) => setTimeout(r, INDEX_PEEK_MS, null))]).catch(() => null).then((index) => {
       if (ws.readyState !== WebSocket.OPEN) return;
       try {
-        ws.send(JSON.stringify({ type: 'hello', platform: os.platform(), version: VERSION, roots: ROOTS, caps: helloCaps(), runEngines: ['claude', 'codex', 'grok'], wire: protocol.WIRE, codex: fs.existsSync(ENGINES.codex), grok: fs.existsSync(ENGINES.grok), runs: caps.engineRuns(), runServers: caps.engineServers ? caps.engineServers() : undefined, persistence: PERSISTENCE || undefined, quarantine: readJson(QUARANTINE_FILE, null) || undefined, index: index || undefined, link: { endpoint: httpOf(dialledOrigin), rtt: link.rtt, failovers: link.failovers, reason: link.reason } }));
+        ws.send(JSON.stringify({ type: 'hello', platform: os.platform(), version: VERSION, roots: ROOTS, caps: helloCaps(), runEngines: ['claude', 'codex', 'grok', 'antigravity'], wire: protocol.WIRE, codex: fs.existsSync(ENGINES.codex), grok: fs.existsSync(ENGINES.grok), antigravity: fs.existsSync(ENGINES.antigravity), runs: caps.engineRuns(), runServers: caps.engineServers ? caps.engineServers() : undefined, persistence: PERSISTENCE || undefined, quarantine: readJson(QUARANTINE_FILE, null) || undefined, index: index || undefined, link: { endpoint: httpOf(dialledOrigin), rtt: link.rtt, failovers: link.failovers, reason: link.reason } }));
       } catch { /* the socket closed under us; the redial says hello again */ }
     });
     // The origin this dial actually used, which is not always the one in agent.env: the
@@ -1048,7 +1055,7 @@ function dial() {
     heartbeat = setInterval(() => {
       if (ws.readyState !== WebSocket.OPEN) return;
       const n = health.beat(Date.now(), ws.bufferedAmount);
-      try { ws.send(JSON.stringify({ type: 'heartbeat', n, rtt: health.rtt() ?? undefined, codex: fs.existsSync(ENGINES.codex), grok: fs.existsSync(ENGINES.grok) })); } catch {}
+      try { ws.send(JSON.stringify({ type: 'heartbeat', n, rtt: health.rtt() ?? undefined, codex: fs.existsSync(ENGINES.codex), grok: fs.existsSync(ENGINES.grok), antigravity: fs.existsSync(ENGINES.antigravity) })); } catch {}
       const verdict = endpoints && welcomed ? health.verdict() : null;
       if (!verdict) return;
       linkLost = verdict;
@@ -1073,8 +1080,16 @@ function dial() {
     // files landing, not the process starting. Cleared regardless of whether our
     // version matches what the master now wants: we are demonstrably healthy, and
     // closing a version gap is the master's job (it will just push again).
+    // Engines the owner switched off on this machine (features/01 phase 5): named
+    // on every welcome and again whenever the owner flips one. Absent or empty
+    // means every engine is on.
+    if (m.type === 'engines') {
+      if (caps.setDisabledEngines) caps.setDisabledEngines(m.disabledEngines);
+      return;
+    }
     if (m.type === 'welcome') {
       welcomed = true;
+      if (caps.setDisabledEngines) caps.setDisabledEngines(m.disabledEngines);
       if (readJson(STATE_FILE, null)) {
         log.info(`Update to version ${VERSION} confirmed by Termdeck — it is now the version this machine keeps.`);
         rmrf(STATE_FILE);
@@ -1191,7 +1206,7 @@ function dial() {
     // idle tunnel (routine, reconnects), 1000 is usually Termdeck restarting for
     // a deploy, 4001 would be the machine's access being revoked.
     const why = code === 1000 ? 'Termdeck restarted (usually a Termdeck update being released)'
-      : code === 1001 || code === 1006 ? 'the network connection dropped'
+      : code === 1001 || code === 1006 ? `the network connection dropped (code ${code})`
       : code === 1013 ? 'Termdeck asked it to reconnect'
       : `connection closed (code ${code || 'unknown'})`;
     log.info(`Disconnected from Termdeck — ${why}${detail ? `: ${detail}` : ''}. Reconnecting in ${Math.round(backoff / 1000)}s. Chats on this machine are paused until it reconnects.`);
@@ -1220,9 +1235,11 @@ function dial() {
     // this machine. Both are the master's considered answer rather than a transport
     // failure, and neither changes on the timescale of a reconnect.
     if (status === 401 || status === 402) {
-      const first = backoffMax !== AUTH_BACKOFF_MAX;
-      backoffMax = AUTH_BACKOFF_MAX;
-      backoff = Math.max(backoff, AUTH_BACKOFF_MS);
+      const first = backoffMax !== AUTH_BACKOFF_MAX && backoffMax !== AUTH_STALE_MAX;
+      if (status === 401) refusedSince = refusedSince || Date.now();
+      else refusedSince = 0;
+      backoffMax = refusedSince && Date.now() - refusedSince > AUTH_STALE_AFTER_MS ? AUTH_STALE_MAX : AUTH_BACKOFF_MAX;
+      backoff = Math.min(Math.max(backoff, AUTH_BACKOFF_MS), backoffMax);
       const fix = status === 401
         ? 'Termdeck does not recognise this machine\'s token — it was most likely removed, or re-added under another account, in the dashboard. Re-run the install command from termdeck.io/cloud to reconnect this machine.'
         : 'This machine is over the plan limit for its account. Upgrade the plan or remove another machine and it will reconnect on its own.';

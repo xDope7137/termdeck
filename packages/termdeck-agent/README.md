@@ -1,6 +1,6 @@
 # termdeck-agent
 
-Connect a machine to [Termdeck](https://termdeck.io), the web UI for Claude Code, Codex and Grok CLI sessions. Your coding agents keep running on your own machine; you drive them from any browser or phone.
+Connect a machine to [Termdeck](https://termdeck.io), the web UI for Claude Code, Codex, Grok and Antigravity CLI sessions. Your coding agents keep running on your own machine; you drive them from any browser or phone.
 
 This CLI installs the Termdeck agent, keeps it running across reboots, and repairs or removes it. It works on macOS, Linux and Windows.
 

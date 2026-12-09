@@ -420,6 +420,56 @@ function unstripPos(strips, pos) {
   return raw;
 }
 
+// A tail that was widened to find something (the prompt a window anchors on)
+// is mostly bytes nobody asked for: the read is local disk, the reply is the
+// tunnel. This cuts a widened tail down to the latest line from which
+// `enough(buf)` still holds, and never later than `floorOffset`, the file byte
+// the caller's unwidened tail started at, so the reply is that tail plus only
+// what the widening was for. Returns the same shape readTail does, starting at
+// a line boundary, with `startLine` and `cutOffset` moved to match, which is
+// all a cursor or a page above it ever reads; null when nothing can be cut.
+//
+// `raw` is the read as it came off disk; `transform` (stripImagePayloads, via
+// the agent) is applied to judge it and again to the cut result, because a
+// stub is numbered by its place in the reply it is in.
+function trimTail(raw, { floorOffset, enough, transform = null, headBytes = 0 }) {
+  const base = raw.cutOffset || 0;
+  if (!(floorOffset > base)) return null;
+  const seen = transform ? transform(raw) : raw;
+  const buf = seen.buf;
+  const strips = seen.strips || null;
+  // The floor, as a position in what is judged: stubs are shorter than the
+  // payloads they stand for.
+  let floor = floorOffset - base;
+  for (const x of strips || []) { if (x.offset < floorOffset - base) floor -= x.len - x.stub; }
+  if (!(floor > 0) || floor > buf.length) return null;
+  const starts = [0];
+  for (let i = buf.indexOf(NL); i !== -1 && i + 1 <= floor; i = buf.indexOf(NL, i + 1)) starts.push(i + 1);
+  if (starts[starts.length - 1] !== floor) return null; // the floor is not a line start here: leave it whole
+  const ok = (k) => { try { return !!enough(buf.subarray(starts[k])); } catch { return false; } };
+  let lo = 0; // always enough: the caller judged the whole of it
+  let hi = starts.length - 1;
+  if (ok(hi)) lo = hi;
+  else {
+    while (hi - lo > 1) {
+      const mid = (lo + hi) >> 1;
+      if (ok(mid)) lo = mid; else hi = mid;
+    }
+  }
+  if (lo === 0) return null;
+  const at = starts[lo];
+  const rawAt = unstripPos(strips, at);
+  let head = raw.head || null;
+  // A whole read carried no head because it WAS the head; cut, it is not.
+  if (!head && headBytes > 0 && raw.whole) {
+    const top = raw.buf.subarray(0, Math.min(headBytes, raw.buf.length));
+    const last = top.lastIndexOf(NL);
+    head = last === -1 ? top : top.subarray(0, last + 1);
+  }
+  const cut = { ...raw, buf: raw.buf.subarray(rawAt), startLine: (raw.startLine || 0) + lo, cutOffset: base + rawAt, whole: false, head };
+  return transform ? transform(cut) : cut;
+}
+
 // ---- the backwards page (features/04 phase 5) ----
 //
 // A page of scroll-back is the whole lines ENDING at `endOffset` (exclusive),
@@ -727,7 +777,7 @@ async function scanTailWidening(size, read, scan, opts = LAST_PROMPT_WINDOWS) {
 
 module.exports = {
   HEAD_BYTES,
-  readTail, readTailFilled, FILL_WINDOWS, lineOffset, scanBackLines,
+  readTail, readTailFilled, trimTail, FILL_WINDOWS, lineOffset, scanBackLines,
   stripImagePayloads, unstripPos, IMG_STUB,
   readBefore, readBeforeFilled, sliceBefore, sliceBeforeFilled, offsetOfLine, lineCountTo, LINE_MAX,
   sliceTail, tailCut, countNewlines, tailUnderfilled,

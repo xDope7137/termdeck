@@ -838,11 +838,17 @@ function recordToMessage(rec, allowSidechain = false) {
   if (rec.type === 'file-history-snapshot') {
     const tfb = rec.snapshot && rec.snapshot.trackedFileBackups;
     const files = tfb && typeof tfb === 'object' ? Object.keys(tfb) : [];
+    // A snapshot lists EVERY file tracked so far in the chat, not what its turn
+    // changed (bugreports #2), so its files travel apart from a delta's, with the
+    // folder each one lives in. The scanner's fold decides which of them count.
+    const tracked = {};
+    for (const f of files) tracked[f] = (tfb[f] && typeof tfb[f].realParentDir === 'string' && tfb[f].realParentDir) || null;
     return {
       role: 'checkpoint',
       messageId: rec.messageId || (rec.snapshot && rec.snapshot.messageId) || null,
       uuid: rec.uuid || null,
       timestamp: (rec.snapshot && rec.snapshot.timestamp) || rec.timestamp || null,
+      tracked,
       blocks: [{ kind: 'checkpoint', files: files.slice(0, 60), fileCount: files.length }],
     };
   }
@@ -1108,6 +1114,28 @@ function modelChoiceName(rec) {
   return m ? m[1].trim() : null;
 }
 
+// The CLI's file-writing tools: the only writes its file history backs up, so
+// the only ones a checkpoint can put back.
+const EDIT_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
+// One spelling for a path, whatever machine wrote it: forward slashes, no
+// doubled separators, and a Windows drive path lowercased (its file system
+// ignores case). Pure string work: this runs on the master too, which is not
+// the OS the path came from.
+function normEditPath(p) {
+  const s = String(p).replace(/\\/g, '/').replace(/\/{2,}/g, '/').replace(/\/\.\//g, '/');
+  return /^[a-z]:\//i.test(s) ? s.toLowerCase() : s;
+}
+// Did one of a turn's edits write the tracked file `rel` (relative to `dir`,
+// or already absolute)? The suffix match covers a folder the record does not
+// name: a tracked key is relative to the session's own folder.
+function editTouched(edits, rel, dir) {
+  const r = normEditPath(rel).replace(/^\.\//, '');
+  if (r.startsWith('/') || /^[a-z]:\//.test(r)) return edits.has(r);
+  if (dir && edits.has(normEditPath(`${dir}/${r}`))) return true;
+  for (const e of edits) if (e.endsWith(`/${r}`)) return true;
+  return false;
+}
+
 // Per-line accumulator shared by the streaming (local disk) and buffer (relay/tunnel)
 // scanners so both produce byte-identical output. feed(line) per line; finish() at EOF.
 // `usageSeed` is the cursor's carried state: { usageId }, the last message.id
@@ -1156,6 +1184,9 @@ function makeClaudeScanner(since, allowSidechain = false, startLine = 0, usageSe
   // 1,525 assistant records carried `effort` across 8 transcripts on this box.
   let effort = null;
   let usage = null;
+  // The chat's first request: the system prompt, tools and memory files, plus one
+  // prompt. A compaction's postTokens leaves all of that out (see claudeUsage).
+  let baseTokens = null;
   let activeStartedAt = null;
   // Session-total tokens, for a cumulative cost estimate (matches Claude Code's
   // own /cost, which sums live in-process — this sums from disk instead, so it
@@ -1188,6 +1219,13 @@ function makeClaudeScanner(since, allowSidechain = false, startLine = 0, usageSe
   const cpRows = new Map(); // prompt message -> { message, ids: [] }
   const anchors = new Map(); // uuid -> the prompt message with that uuid
   let currentPrompt = null; // the prompt whose turn is open, for ids that name no prompt
+  // What each prompt's turn wrote with the CLI's edit tools, as normalised paths.
+  // A snapshot carries the chat's whole tracked set forward into every later turn,
+  // and re-editing a file that is already tracked writes no delta, so "a file this
+  // turn changed" is a delta of the turn, or a tracked file one of its edit tools
+  // wrote (bugreports #2). Without this, a turn that only answered in words, or
+  // was stopped before it did anything, offered to restore the chat's old files.
+  const editsByPrompt = new Map(); // prompt message -> Set(normalised path)
 
   function feed(line) {
     const idx = lineCount;
@@ -1259,6 +1297,7 @@ function makeClaudeScanner(since, allowSidechain = false, startLine = 0, usageSe
       if (typeof rec.effort === 'string' && rec.effort) effort = rec.effort; // last real turn wins
       if (rec.message.usage) {
         usage = rec.message.usage; // last real turn's usage wins
+        if (since === 0 && baseTokens == null) baseTokens = inputSide(contextSample(usage)) || null;
         const msgId = rec.message.id || null;
         if (msgId && msgId !== cumUsageMessageId) {
           cumUsageMessageId = msgId;
@@ -1276,14 +1315,18 @@ function makeClaudeScanner(since, allowSidechain = false, startLine = 0, usageSe
       const mn = modelChoiceName(rec);
       if (mn) modelName = mn; // /model after the last turn — current model until the next response
     }
-    // A compaction states what the context holds afterwards (compactMetadata
-    // .postTokens). Until the next assistant turn, that IS the occupancy: the
-    // last turn's usage describes a context that no longer exists, which is how
+    // A compaction states what the conversation holds afterwards (compactMetadata
+    // .postTokens). Until the next assistant turn that is the best count there is:
+    // the last turn's usage describes a context that no longer exists, which is how
     // the header meter sat at the pre-compact figure after /compact finished.
+    // It leaves out the system prompt and tools, so the browser adds `baseTokens`
+    // (public/js/logic/models.js carryUsage). Over 12 real compactions postTokens
+    // alone read 51-71% under the next request; with the base, within 19%.
     if (rec.type === 'system' && rec.subtype === 'compact_boundary' && !rec.isSidechain) {
       const post = rec.compactMetadata && Number(rec.compactMetadata.postTokens);
-      if (Number.isFinite(post) && post >= 0) usage = { input_tokens: post };
+      if (Number.isFinite(post) && post >= 0) usage = { input_tokens: post, compacted: true };
     }
+    if (rec.type === 'assistant' && !rec.isSidechain && currentPrompt) noteEdits(rec);
     const message = recordToMessage(rec, allowSidechain);
     if (!message) return;
     // What this API response cost in tokens, on the message itself, so the
@@ -1360,16 +1403,35 @@ function makeClaudeScanner(since, allowSidechain = false, startLine = 0, usageSe
       // `sighting` is the fallback anchor: the turn that was open when this
       // checkpoint was first written. It is only consulted at finish(), once the
       // id has had the whole file to turn up as a prompt of its own.
-      st = { files: new Set(), timestamp: null, sighting: currentPrompt, row: null };
+      st = { files: new Set(), tracked: new Map(), timestamp: null, sighting: currentPrompt, row: null };
       cpById.set(id, st);
     }
-    for (const f of (cp.blocks[0] && cp.blocks[0].files) || []) st.files.add(f);
+    // A later snapshot of the same id (an update) supersedes the earlier one.
+    if (cp.tracked) st.tracked = new Map(Object.entries(cp.tracked));
+    else for (const f of (cp.blocks[0] && cp.blocks[0].files) || []) st.files.add(f);
     // Turn start is the moment being restored to, so the earliest stamp wins — a
     // delta's is whenever that one file happened to get copied, minutes in.
     if (cp.timestamp && (!st.timestamp || cp.timestamp < st.timestamp)) st.timestamp = cp.timestamp;
     // The prompt is normally long past by the time the first file is backed up.
     if (!st.row && anchors.has(id)) attachCheckpoint(id, st, anchors.get(id));
     else if (st.row) paintCheckpoint(st.row);
+  }
+
+  function noteEdits(rec) {
+    const content = rec.message && Array.isArray(rec.message.content) ? rec.message.content : [];
+    let set = null;
+    for (const b of content) {
+      if (!b || b.type !== 'tool_use' || !EDIT_TOOLS.has(b.name) || !b.input) continue;
+      const p = b.input.file_path || b.input.notebook_path;
+      if (typeof p !== 'string' || !p) continue;
+      if (!set) {
+        set = editsByPrompt.get(currentPrompt);
+        if (!set) editsByPrompt.set(currentPrompt, (set = new Set()));
+      }
+      set.add(normEditPath(p));
+    }
+    const row = set && cpRows.get(currentPrompt);
+    if (row) paintCheckpoint(row);
   }
 
   // Put `id` on its prompt's row, creating that row if this is the turn's first
@@ -1387,6 +1449,7 @@ function makeClaudeScanner(since, allowSidechain = false, startLine = 0, usageSe
           blocks: [{ kind: 'checkpoint', files: [], fileCount: 0 }],
         },
         ids: [],
+        prompt,
       };
       cpRows.set(prompt, row);
       const at = messages.indexOf(prompt);
@@ -1403,10 +1466,12 @@ function makeClaudeScanner(since, allowSidechain = false, startLine = 0, usageSe
   function paintCheckpoint(row) {
     const files = new Set();
     let timestamp = null;
+    const edits = editsByPrompt.get(row.prompt);
     for (const id of row.ids) {
       const st = cpById.get(id);
       if (!st) continue;
       for (const f of st.files) files.add(f);
+      if (edits) for (const [f, dir] of st.tracked) if (editTouched(edits, f, dir || currentCwd || cwd)) files.add(f);
       if (st.timestamp && (!timestamp || st.timestamp < timestamp)) timestamp = st.timestamp;
     }
     row.message.messageId = row.ids[0];
@@ -1442,6 +1507,7 @@ function makeClaudeScanner(since, allowSidechain = false, startLine = 0, usageSe
     const totalLines = lastLineBad ? lineCount - 1 : lineCount;
     return {
       messages, totalLines, cwd, currentCwd, gitBranch, prLink, model, modelName, effectiveModel, effort, permissionMode, usage,
+      baseTokens,
       cumulativeUsage: sawUsage ? cumUsage : null,
       activeStartedAt,
       // Chained by the framed cursor and carried in the cursor token, never in a
@@ -1498,7 +1564,9 @@ function scanText(text, since, allowSidechain = false) {
 // any pinned-live / cache-revalidate catch-up after a big burst.
 function needsRescan(scan, since) {
   if (since <= 0) return false;
-  return scan.totalLines < since || scan.messages.length > MAX_MESSAGES;
+  // `rewrites`: the window changes what rows above it should say (Antigravity,
+  // see scanGrokLines), and a delta can only append.
+  return scan.totalLines < since || scan.messages.length > MAX_MESSAGES || scan.rewrites === true;
 }
 
 async function parseTranscript(filePath, since = 0) {
@@ -1828,6 +1896,7 @@ function finishClaudeParse(scan, since, reset) {
     result.effort = scan.effort || null;
     result.permissionMode = scan.permissionMode || null;
     result.usage = claudeUsage(scan.usage);
+    if (result.usage && scan.baseTokens) result.usage.baseTokens = scan.baseTokens;
     result.activeStartedAt = scan.activeStartedAt || null;
     // Already in canonical shape (see makeClaudeScanner) — no per-message
     // transform needed, it's a running sum, not one API usage object.
@@ -2157,14 +2226,21 @@ function createParseCursor(engine, opts = {}) {
       scanGrokLines(tailLine === null ? lines : lines.concat(tailLine), s, seedArg, startLine);
     return makeFramedCursor(since, scanGrok, finishGrokParse, opts.turnSeed, ringBytes, resume);
   }
+  if (engine === 'antigravity') {
+    const scanAgy = (lines, tailLine, s, startLine, seedArg) =>
+      scanGrokLines(tailLine === null ? lines : lines.concat(tailLine), s, seedArg, startLine, true);
+    return makeFramedCursor(since, scanAgy, finishGrokParse, opts.turnSeed, ringBytes, resume);
+  }
   throw new Error(`no parse cursor for engine: ${engine}`);
 }
 
 // Canonical wire shape shared by both engines and the live run-complete event:
 // { contextTokens, inputTokens, freshInput, cacheRead, cacheCreate, outputTokens,
-// contextWindow }. contextTokens is the current context occupancy (the input side
-// of the last turn) and always == cacheRead + cacheCreate + freshInput, so the UI
-// can render a segmented breakdown that sums to the total. Computed per engine
+// contextWindow }. contextTokens is the current context occupancy: what the last
+// request read plus the reply it produced, which is in the window from then on.
+// It always == cacheRead + cacheCreate + freshInput + outputTokens, so the UI can
+// render a split that sums to the total. This is the CLI's own count: the preTokens
+// it writes at a compaction is the last response's input plus output. Per engine
 // because Claude's input_tokens EXCLUDES cache reads while Codex's INCLUDES them.
 // contextWindow is null for Claude (the frontend fills it from max_input_tokens)
 // and comes straight off the rollout for Codex.
@@ -2190,10 +2266,20 @@ function messageUsage(u, model) {
   return out;
 }
 
-function claudeUsage(u) {
-  if (!u) return null;
+// A response that made several model calls (a server-side tool) totals them all,
+// counting one context more than once. The last call is the one that measured it.
+function contextSample(u) {
+  const calls = Array.isArray(u.iterations) ? u.iterations.filter((i) => i && i.type === 'message') : [];
+  return calls.length > 1 ? calls[calls.length - 1] : u;
+}
+const inputSide = (u) => (u.input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0);
+
+function claudeUsage(raw) {
+  if (!raw) return null;
+  const u = contextSample(raw);
   return {
-    contextTokens: (u.input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0),
+    contextTokens: inputSide(u) + (u.output_tokens || 0),
+    ...(u.compacted ? { compacted: true } : {}),
     inputTokens: u.input_tokens ?? null,
     freshInput: u.input_tokens ?? null, // Claude input_tokens is already the uncached-new portion
     cacheRead: u.cache_read_input_tokens ?? null,
@@ -2348,8 +2434,9 @@ function lastRecordAt(text, engine) {
     let rec;
     try { rec = JSON.parse(line); } catch { continue; } // the tail window may cut line 0 in half
     // Grok stamps the ACP frame, in seconds, with the agent's own ms clock beside
-    // it, in the same precedence lastGrokUserInputAt reads them in.
-    const ts = engine === 'grok'
+    // it, in the same precedence lastGrokUserInputAt reads them in. Antigravity's
+    // journal is written in that envelope.
+    const ts = engine === 'grok' || engine === 'antigravity'
       ? (rec && rec.params && rec.params._meta && rec.params._meta.agentTimestampMs)
         || (typeof rec.timestamp === 'number' ? rec.timestamp * 1000 : NaN)
       : engine === 'codex' ? codexTimestampMs(rec && rec.timestamp) : Date.parse(rec && rec.timestamp);
@@ -3719,15 +3806,16 @@ function finishRolloutParse(scan, since, reset) {
   return result;
 }
 
-// Codex token_count.info → canonical usage shape. `last_token_usage.input_tokens`
-// (which already includes cached) is the current context occupancy;
+// Codex token_count.info → canonical usage shape. The last request's total (input,
+// which already includes cached, plus output) is the current context occupancy, as
+// in Codex's own TUI;
 // `model_context_window` is the real denominator, straight off the rollout.
 function codexUsage(info) {
   if (!info) return null;
   const last = info.last_token_usage || info.total_token_usage || {};
   const cached = last.cached_input_tokens ?? 0;
   return {
-    contextTokens: last.input_tokens ?? null,
+    contextTokens: last.total_tokens ?? (last.input_tokens != null ? last.input_tokens + (last.output_tokens || 0) : null),
     inputTokens: last.input_tokens ?? null,
     // codex input_tokens INCLUDES cached, so fresh = input - cached (keeps the
     // segments summing to contextTokens like Claude); no separate cache-write bucket
@@ -3805,6 +3893,19 @@ function grokPromptId(rec) {
   const meta = params && params._meta;
   if (meta && typeof meta.promptId === 'string' && meta.promptId) return meta.promptId;
   return null;
+}
+
+// The absolute paths an Antigravity edit call names (ACP locations, a diff's
+// path, agy's own argument names). lib/agy-checkpoints.js editPaths is the twin
+// the restore uses; this one only labels the marker.
+function agyEditPaths(u) {
+  const out = [];
+  const add = (p) => { if (typeof p === 'string' && (p.startsWith('/') || /^[A-Za-z]:[\\/]/.test(p))) out.push(p); };
+  if (Array.isArray(u.locations)) for (const l of u.locations) add(l && l.path);
+  if (Array.isArray(u.content)) for (const c of u.content) if (c && c.type === 'diff') add(c.path);
+  const raw = u.rawInput && typeof u.rawInput === 'object' ? u.rawInput : null;
+  if (raw) { add(raw.Path); add(raw.TargetFile); add(raw.path); add(raw.file_path); }
+  return out;
 }
 
 function grokChunkText(content) {
@@ -3909,19 +4010,270 @@ function scanGrokUpdatesText(text, since, turnSeed) {
   return scanGrokLines(lines, since, turnSeed, 0);
 }
 
+/* ================= Antigravity (agy) journal ================= */
+
+// Antigravity keeps its conversations in SQLite, so Termdeck writes its own
+// journal of each chat (lib/antigravity-journal.js) in the envelope Grok writes:
+// one ACP session/update per line. The scanner below is therefore Grok's, with
+// an `agy` switch for the places the two CLIs fill the same frame differently:
+//
+//  - a tool is named by `name` and `kind` ("run_command", "execute") and its
+//    arguments are agy's own (CommandLine, Path, Content), so agyToolParts turns
+//    them into the names and inputs the other engines' tools already draw with.
+//  - a session/load replay carries ONE tool_call frame per tool that already
+//    holds its terminal status and output, so that frame emits the result too.
+//  - an edit's before/after text arrives as a {type:'diff'} content item, on the
+//    terminal update (and on the approval's toolCall), not in rawInput.
+//  - a command's output is wrapped in a "Created At / Completed At / Command
+//    exited with code N / Command output:" preamble, with the code beside it in
+//    rawOutput.exit_code.
+//  - a failed model call is not an error frame: it is an agent_message_chunk
+//    that starts "⚠ agent executor error:", followed by a normal end_turn.
+//  - usage.inputTokens EXCLUDES cache reads (verified: 4441 input + 14881 cached
+//    + 164 output = 19486 total), the opposite of Grok's.
+
+const AGY_ERROR_RE = /^\s*⚠\s*agent executor error:/;
+
+const firstString = (...vals) => vals.find((v) => typeof v === 'string' && v) || '';
+
+function agyDiffItem(update) {
+  const content = update && Array.isArray(update.content) ? update.content : [];
+  return content.find((i) => i && i.type === 'diff' && typeof i.newText === 'string') || null;
+}
+
+// One ACP tool_call / tool_call_update / approval toolCall -> the tool name and
+// input Termdeck draws. THE one mapping: lib/antigravity-events.js names the live
+// bubble with it and the scanner names the settled block with it, so the two
+// reconcile. Observed argument names: run_command {CommandLine, toolSummary},
+// write_file {Path, Content, Overwrite}. The other spellings are read tolerantly
+// because agy's tool catalogue is not documented.
+function agyToolParts(update) {
+  const u = update && typeof update === 'object' ? update : {};
+  const raw = u.rawInput && typeof u.rawInput === 'object' ? u.rawInput
+    : u.args && typeof u.args === 'object' ? u.args : {};
+  const loc = Array.isArray(u.locations) && u.locations[0] && typeof u.locations[0].path === 'string' ? u.locations[0].path : '';
+  const kind = typeof u.kind === 'string' ? u.kind : '';
+  if (kind === 'execute') {
+    const line = Array.isArray(raw.CommandLine) ? raw.CommandLine.join(' ') : Array.isArray(raw.command) ? raw.command.join(' ') : null;
+    const input = { command: line || firstString(raw.CommandLine, raw.command, raw.Command, u.title) };
+    const description = firstString(raw.toolSummary, raw.description);
+    if (description) input.description = description;
+    return { name: 'Bash', input };
+  }
+  if (kind === 'edit') {
+    const diff = agyDiffItem(u);
+    const filePath = firstString(diff && diff.path, raw.Path, raw.TargetFile, raw.AbsolutePath, raw.FilePath, raw.file_path, raw.path, loc);
+    // The call's own arguments come first. They are in the FIRST frame, so a row
+    // read while the call runs, a row read in a later window than its ending, and
+    // a row read from the whole file all say the same thing. They are also the
+    // change itself: the {type:'diff'} item on the ending holds the WHOLE file
+    // before and after (measured: 224 KB each for a 500 character edit), which the
+    // diff cap would cut down to the file's first lines.
+    const content = [raw.Content, raw.CodeContent, raw.content].find((v) => typeof v === 'string');
+    if (content !== undefined) return { name: 'Write', input: { file_path: filePath, content } };
+    const oldText = [raw.Target, raw.TargetContent, raw.old_string].find((v) => typeof v === 'string');
+    const newText = [raw.Replacement, raw.ReplacementContent, raw.new_string].find((v) => typeof v === 'string');
+    if (oldText !== undefined && newText !== undefined) return { name: 'Edit', input: { file_path: filePath, old_string: oldText, new_string: newText } };
+    // edit_file with several changes to one file: {Path, Edits: [{Target, Replacement}]}.
+    const many = (Array.isArray(raw.Edits) ? raw.Edits : [])
+      .filter((e) => e && typeof e.Target === 'string' && typeof e.Replacement === 'string')
+      .map((e) => ({ old_string: e.Target, new_string: e.Replacement }));
+    if (many.length === 1) return { name: 'Edit', input: { file_path: filePath, ...many[0] } };
+    if (many.length) return { name: 'Edit', input: { file_path: filePath, edits: many } };
+    // No text in the arguments (an approval's toolCall, a replay): the diff item.
+    if (diff) {
+      if (typeof diff.oldText === 'string' && diff.oldText) return { name: 'Edit', input: { file_path: filePath, old_string: diff.oldText, new_string: diff.newText } };
+      return { name: 'Write', input: { file_path: filePath, content: diff.newText } };
+    }
+    // An edit whose text is not in this frame yet: the path now, the diff when it lands.
+    return { name: 'Edit', input: { file_path: filePath } };
+  }
+  if (kind === 'read') {
+    return { name: 'Read', input: { file_path: firstString(raw.AbsolutePath, raw.Path, raw.TargetFile, raw.FilePath, raw.file_path, raw.path, loc, u.title) } };
+  }
+  return { name: firstString(u.name, u.title) || 'tool', input: raw };
+}
+
+// The diff block Claude's Edit/Write render with (diffFor), only when the input
+// holds text to show: an edit known by its path alone keeps its JSON fold.
+function agyBlockDiff(name, input) {
+  if (name === 'Write' && typeof input.content === 'string') return diffFor({ name, input });
+  if (name === 'Edit' && typeof input.old_string === 'string' && typeof input.new_string === 'string') return diffFor({ name, input });
+  if (name === 'Edit' && Array.isArray(input.edits) && input.edits.length) return diffFor({ name: 'MultiEdit', input });
+  return null;
+}
+
+const AGY_READ_KINDS = new Set(['read', 'search', 'fetch', 'think']);
+const AGY_WRITE_KINDS = new Set(['execute', 'edit', 'delete', 'move']);
+
+// Fills (or refills) a tool_use block from the frames seen so far for its call.
+// The NAME is fixed by the first frame: the live bubble was named from that one,
+// and a call that turns out to be a new file keeps its row instead of swapping it.
+function agyFillToolBlock(block, update) {
+  const parts = agyToolParts(update);
+  const name = block.name || parts.name;
+  const input = parts.input && typeof parts.input === 'object' ? parts.input : {};
+  const diff = agyBlockDiff(parts.name, input);
+  const mapped = parts.name === 'Bash' || parts.name === 'Write' || parts.name === 'Edit' || parts.name === 'Read';
+  const title = typeof update.title === 'string' ? update.title.replace(/\s+/g, ' ').trim() : '';
+  const preview = mapped ? inputPreview(parts.name, input) : (title.length > PREVIEW_MAX ? `${title.slice(0, PREVIEW_MAX)}…` : title) || inputPreview(parts.name, input);
+  let inputJson = '';
+  if (!diff) {
+    try { inputJson = JSON.stringify(input, null, 2) || ''; } catch {}
+  }
+  const body = truncate(inputJson, TOOL_INPUT_MAX);
+  block.name = name;
+  block.inputPreview = preview || block.inputPreview || '';
+  block.description = inputDescription(input, block.inputPreview);
+  block.inputJson = body.text; // empty for a diff: the viewer draws the diff, not the JSON
+  block.truncated = body.truncated;
+  if (diff) {
+    block.diff = diff;
+    // A call first seen without its text was named Edit; if it wrote a whole
+    // file the diff still says so.
+    if (parts.name === 'Write') block.diff.write = true;
+  }
+  const kind = typeof update.kind === 'string' && update.kind ? update.kind : null;
+  if (kind) {
+    block.toolKind = kind;
+    block.readOnly = AGY_READ_KINDS.has(kind) ? true : AGY_WRITE_KINDS.has(kind) ? false : null;
+  }
+  return block;
+}
+
+function agyToolUseBlock(toolCallId, update) {
+  return agyFillToolBlock({ kind: 'tool_use', id: toolCallId, name: '', inputPreview: '', description: null, inputJson: '', truncated: false, toolKind: null, readOnly: null }, update);
+}
+
+// What a later frame adds to the ones before it. Frames repeat most fields, and
+// the journal drops a rawInput it already wrote, so the call is the union.
+function agyMergeUpdate(prev, update) {
+  const out = { ...(prev || {}) };
+  for (const k of ['name', 'kind', 'title', 'rawInput', 'args', 'locations', 'content', 'rawOutput', 'status']) {
+    if (update[k] !== undefined && update[k] !== null) out[k] = update[k];
+  }
+  return out;
+}
+
+// "Created At: ...\nCompleted At: ...\nCommand exited with code 0.\n\nCommand output:\nhello\r\n"
+// -> "hello\n". A result with no such preamble (a cancelled command) is left alone.
+function agyCommandOutput(text) {
+  let s = String(text || '');
+  if (/^Created At: /.test(s)) {
+    const at = s.indexOf('\nCommand output:\n');
+    if (at >= 0) s = s.slice(at + '\nCommand output:\n'.length);
+    else s = s.replace(/^(?:Created At: [^\n]*\n|Completed At: [^\n]*\n|Command exited with code -?\d+\.?\n|\n)+/, '');
+  }
+  return s.replace(/\r\n/g, '\n');
+}
+
+// The tool_result block for a call's terminal frame. `call` is the union of its
+// frames (agyMergeUpdate), `name` the block's tool name.
+function agyToolResultBlock(toolCallId, call, name) {
+  const status = typeof call.status === 'string' ? call.status : '';
+  const rawOutput = call.rawOutput && typeof call.rawOutput === 'object' ? call.rawOutput : {};
+  let raw = grokContentText(call.content) || (typeof rawOutput.output === 'string' ? rawOutput.output : '');
+  const isCommand = call.kind === 'execute' || name === 'Bash';
+  if (isCommand) raw = agyCommandOutput(raw);
+  const exit = Number.isFinite(rawOutput.exit_code) ? rawOutput.exit_code : null;
+  const isError = status !== 'completed' || (isCommand && exit != null && exit !== 0);
+  if (!raw.trim() && (call.kind === 'edit' || name === 'Edit' || name === 'Write')) {
+    // An edit answers with its diff and no words; an empty result reads as "nothing happened".
+    const diff = agyDiffItem(call);
+    const where = firstString(diff && diff.path, Array.isArray(call.locations) && call.locations[0] && call.locations[0].path);
+    raw = isError ? `Could not change ${where || 'the file'}` : `${diff && diff.oldText ? 'Edited' : 'Wrote'} ${where || 'the file'}`;
+  }
+  const body = truncate(stripAnsi(raw), TOOL_RESULT_MAX);
+  const ansi = ansiSibling(raw, body.text, TOOL_RESULT_MAX);
+  return {
+    kind: 'tool_result',
+    toolUseId: toolCallId,
+    isError,
+    ...(isCommand && exit != null && exit > 0 ? { exitCode: exit } : {}),
+    text: body.text,
+    ...(ansi ? { textAnsi: ansi } : {}),
+    truncated: body.truncated,
+  };
+}
+
+// The text agy sends in place of an answer when the model call failed, as the
+// notice block Claude's API errors already draw with. The Go error dump after
+// "Status:" is for a log, not a reader.
+function agyErrorBlock(text) {
+  const all = String(text || '');
+  const said = all.replace(AGY_ERROR_RE, '').split(/,?\s*Status: [A-Z_]+,\s*Details:/)[0].replace(/[ \t]+\n/g, '\n').trim();
+  const code = /\b429\b|RESOURCE_EXHAUSTED|quota/i.test(all) ? 'rate_limit'
+    : /\b404\b|NOT_FOUND|is not (?:found|supported|recognized)/i.test(all) ? 'model_not_found'
+      : 'unknown';
+  return { kind: 'api-error', code, text: said.length > 1200 ? `${said.slice(0, 1200)}…` : said };
+}
+
+// agy's turn usage in the canonical shape. inputTokens here is the whole input
+// side (fresh + cached), which is what the other engines mean by it.
+// One turn_completed usage in the counting shape. The journal holds two shapes of
+// it: agy's own answer, where inputTokens leaves the cache reads out (4441 fresh +
+// 14881 cached + 164 out = 19486 total), and the agent's summed copy
+// (lib/antigravity-events.js normalizeUsage), where inputTokens already holds them
+// (18688 read, 14335 of it cached, + 125 out = 18813 total). totalTokens tells the
+// two apart; a line without it is read the way agy writes it.
+function agyTurnUsage(usage) {
+  if (!usage || typeof usage !== 'object') return null;
+  const n = (v) => (v != null && Number.isFinite(v) ? v : null);
+  const raw = n(usage.inputTokens);
+  const cached = n(usage.cachedReadTokens);
+  const written = n(usage.cachedWriteTokens);
+  const out = n(usage.outputTokens);
+  const total = n(usage.totalTokens);
+  const holdsCache = raw != null && total != null && out != null && (cached || written) && raw + out === total;
+  const input = raw == null ? null : holdsCache ? raw : raw + (cached || 0) + (written || 0);
+  return {
+    inputTokens: input,
+    freshInput: input == null ? null : Math.max(0, input - (cached || 0) - (written || 0)),
+    cacheRead: cached,
+    cacheCreate: written || null,
+    outputTokens: out,
+  };
+}
+
+function agyUsage(usage, contextTokens, contextWindow) {
+  if (!usage && contextTokens == null) return null;
+  const n = (v) => (v != null && Number.isFinite(v) ? v : null);
+  const t = agyTurnUsage(usage) || {};
+  return {
+    contextTokens: n(contextTokens),
+    inputTokens: t.inputTokens ?? null,
+    freshInput: t.freshInput ?? null,
+    cacheRead: t.cacheRead ?? null,
+    cacheCreate: t.cacheCreate ?? null,
+    outputTokens: t.outputTokens ?? null,
+    contextWindow: n(contextWindow),
+    modelCalls: null,
+  };
+}
+
 // Line-array core, mirror of scanRolloutLines: `startLine` is the absolute
 // line number of lines[0]; the turnSeed object (turnId + tool/result id sets)
 // is the only cross-window state and the cursor chains it per feed.
-function scanGrokLines(lines, since, turnSeed, startLine = 0) {
+//
+// `agy` reads the same envelope as Antigravity's journal (see the block above).
+function scanGrokLines(lines, since, turnSeed, startLine = 0, agy = false) {
   const messages = [];
   let lastLineBad = false;
   let turnId = null;
   let seedToolIds = null;
   let seedResultIds = null;
+  // Antigravity only: what a window needs from the ones before it to read like
+  // the whole file does (see `agy` in the returned turnState).
+  let seedAgy = null;
   if (turnSeed && typeof turnSeed === 'object') {
     turnId = turnSeed.turnId || null;
-    seedToolIds = turnSeed.toolIds || null;
-    seedResultIds = turnSeed.resultIds || null;
+    // A seed that rode in a browser cursor (lib/cloud/transcript-cursor.js) has been
+    // through JSON, where a Set becomes an array; one from the live cache is still
+    // a Set. Both are read with .has below.
+    const asSet = (v) => (v instanceof Set ? v : Array.isArray(v) ? new Set(v) : null);
+    seedToolIds = asSet(turnSeed.toolIds);
+    seedResultIds = asSet(turnSeed.resultIds);
+    if (agy) seedAgy = turnSeed.agy && typeof turnSeed.agy === 'object' ? turnSeed.agy : null;
   } else if (typeof turnSeed === 'string') {
     turnId = turnSeed;
   }
@@ -3932,9 +4284,50 @@ function scanGrokLines(lines, since, turnSeed, startLine = 0) {
   // the previous prompt.
   let inUserPrompt = false;
   let lastTotalTokens = null; // params._meta.totalTokens — live context occupancy
+  let lastContextWindow = null; // params._meta.contextWindow: only Antigravity's journal carries it
   let lastUsage = null; // turn_completed.usage (I/O breakdown; inputTokens may be multi-call sum)
-  let model = null;
+  // Antigravity only: every turn's spend added up, for the chat's cost. Vouched
+  // for only by a whole-file read (finishGrokParse), like Claude's session total.
+  let agyTotal = null;
+  // The model the open prompt named. Carried across windows for Antigravity: a
+  // turn's closing line is priced with it, and that line is rarely in the window
+  // its prompt was in.
+  let model = seedAgy && typeof seedAgy.model === 'string' && seedAgy.model ? seedAgy.model : null;
+  const modelFromSeed = model;
+  let agyModelSeen = false;
+  // True when this window cannot say what an earlier one already drew wrongly: a
+  // restore row that gained its files after its prompt went by, a turn's spend
+  // whose reply is above the window. A delta is append-only, so the answer is the
+  // whole file again (needsRescan), which the reader gets as a repaint in place.
+  let agyRewrites = false;
+  // The turn an assistant message was last opened for, in any window.
+  let agySaid = seedAgy && typeof seedAgy.said === 'string' ? seedAgy.said : null;
+  // toolCallId -> { name, kind } of calls still running when the last window
+  // ended, so their ending is read as the tool it is.
+  const seedCalls = seedAgy && seedAgy.calls && typeof seedAgy.calls === 'object' ? seedAgy.calls : null;
   const toolCalls = new Map(); // toolCallId -> { block, resultEmitted } (block is null for an id known only via the seed)
+  // Antigravity restore points (lib/agy-checkpoints.js): the row drawn above the
+  // prompt a termdeck_checkpoint line guards, and the files that turn's edit calls
+  // touched. A row that gained no file in this window is dropped at the end, the
+  // way the Claude fold drops a checkpoint that never gained one.
+  const agyCheckpointRows = [];
+  let agyCheckpointOpen = null; // { id, row, root, files: Set, editIds: Set, shown }
+  // The restore point that was open when the last window ended. Its row (if it
+  // had files by then) is above this window: `shown` is how many files it listed.
+  if (seedAgy && seedAgy.cp && typeof seedAgy.cp === 'object' && typeof seedAgy.cp.id === 'string') {
+    const c = seedAgy.cp;
+    agyCheckpointOpen = {
+      id: c.id,
+      row: null,
+      root: typeof c.root === 'string' ? c.root : '',
+      files: new Set(Array.isArray(c.files) ? c.files : []),
+      editIds: new Set(Array.isArray(c.editIds) ? c.editIds : []),
+      shown: Number.isFinite(c.shown) ? c.shown : 0,
+    };
+  }
+  // A restore point whose row is above this window lists fewer files than its
+  // turn changed: only a whole read can put that right.
+  const agyCheckpointStale = (cp) => Boolean(cp && !cp.row && cp.files.size !== cp.shown);
 
   function turnKey() {
     return `turn:${turnId || `orphan${since}`}`;
@@ -3949,6 +4342,7 @@ function scanGrokLines(lines, since, turnSeed, startLine = 0) {
     if (prev && prev.role === 'assistant' && prev.messageId === key) return prev;
     const msg = { role: 'assistant', messageId: key, uuid: null, timestamp: ts || null, blocks: [] };
     messages.push(msg);
+    if (agy) agySaid = turnId || null;
     return msg;
   }
 
@@ -3964,6 +4358,30 @@ function scanGrokLines(lines, since, turnSeed, startLine = 0) {
       return;
     }
     blocks.push({ kind, text: textVal });
+  }
+
+  // A finished Antigravity turn: its spend joins the chat's total, and rides on the
+  // turn's reply (with the model it ran on) so the turn's closing line can price
+  // it the way it prices a Claude turn (public/js/transcript-view.js summedUsage).
+  // Only a reply in this same window is written to: a usage-only bubble would
+  // draw as an empty one.
+  function agyNoteTurn(raw) {
+    const t = agyTurnUsage(raw);
+    if (!t || (!t.freshInput && !t.cacheRead && !t.cacheCreate && !t.outputTokens)) return;
+    agyTotal = agyTotal || { freshInput: 0, cacheRead: 0, cacheCreate: 0, outputTokens: 0 };
+    for (const k of ['freshInput', 'cacheRead', 'cacheCreate', 'outputTokens']) agyTotal[k] += t[k] || 0;
+    const prev = messages[messages.length - 1];
+    if (prev && prev.role === 'assistant' && prev.messageId === turnKey()) {
+      const u = { freshInput: t.freshInput || 0, cacheRead: t.cacheRead || 0, cacheCreate: t.cacheCreate || 0, outputTokens: t.outputTokens || 0 };
+      // A thinking-level id ("gemini-3.6-flash-high") still prices: the rate table
+      // matches the longest prefix (public/js/logic/pricing.js).
+      if (model) u.model = model;
+      prev.usage = u;
+    } else if (turnId && agySaid === turnId) {
+      // The reply is above this window (it went quiet long enough to be written
+      // before the turn ended), so nothing here can carry its spend.
+      agyRewrites = true;
+    }
   }
 
   for (let i = 0; i < lines.length; i++) {
@@ -3998,12 +4416,56 @@ function scanGrokLines(lines, since, turnSeed, startLine = 0) {
     if (frameMeta && typeof frameMeta.totalTokens === 'number' && Number.isFinite(frameMeta.totalTokens)) {
       lastTotalTokens = frameMeta.totalTokens;
     }
+    if (frameMeta && typeof frameMeta.contextWindow === 'number' && Number.isFinite(frameMeta.contextWindow) && frameMeta.contextWindow > 0) {
+      lastContextWindow = frameMeta.contextWindow;
+    }
 
-    const ts = typeof rec.timestamp === 'number' ? rec.timestamp * 1000 : null;
+    // The journal stamps whole seconds like Grok and the write's own ms beside it.
+    const ts = agy && frameMeta && Number.isFinite(frameMeta.agentTimestampMs) && frameMeta.agentTimestampMs > 0 ? frameMeta.agentTimestampMs
+      : typeof rec.timestamp === 'number' ? rec.timestamp * 1000 : null;
     if (update.sessionUpdate !== 'user_message_chunk') inUserPrompt = false;
+
+    if (agy && update.sessionUpdate === 'termdeck_checkpoint') {
+      if (typeof update.checkpointId === 'string' && update.checkpointId) {
+        // The turn before never wrote its closing line (the agent died mid-turn).
+        if (agyCheckpointStale(agyCheckpointOpen)) agyRewrites = true;
+        const row = { role: 'checkpoint', messageId: update.checkpointId, uuid: null, timestamp: ts, blocks: [{ kind: 'checkpoint', files: [], fileCount: 0 }] };
+        messages.push(row);
+        agyCheckpointOpen = { id: update.checkpointId, row, root: typeof update.root === 'string' ? update.root : '', files: new Set(), editIds: new Set(), shown: 0 };
+        agyCheckpointRows.push(agyCheckpointOpen);
+      }
+      continue;
+    }
+    if (agy && agyCheckpointOpen && (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update')) {
+      const cp = agyCheckpointOpen;
+      if (update.kind === 'edit' && update.toolCallId) cp.editIds.add(update.toolCallId);
+      // Only an edit that went through changed a file. One that was refused, failed
+      // or is still waiting for its approval wrote nothing to put back.
+      if (update.status === 'completed' && (update.kind === 'edit' || (update.toolCallId && cp.editIds.has(update.toolCallId)))) {
+        for (const p of agyEditPaths(update)) {
+          const rel = cp.root && p.startsWith(cp.root + '/') ? p.slice(cp.root.length + 1) : p;
+          cp.files.add(rel);
+        }
+      }
+      if (update.toolCallId && TERMINAL_TOOL_STATUSES.has(update.status)) cp.editIds.delete(update.toolCallId);
+    }
 
     switch (update.sessionUpdate) {
       case 'user_message_chunk': {
+        // An image the reader attached (the Antigravity journal writes one chunk per
+        // image after the text): it joins the prompt it came with.
+        const c = update.content;
+        if (agy && c && c.type === 'image' && typeof c.data === 'string' && /^image\/(png|jpeg|gif|webp)$/.test(c.mimeType || '')) {
+          const last = messages[messages.length - 1];
+          const block = { kind: 'image', src: `data:${c.mimeType};base64,${c.data}` };
+          if (inUserPrompt && last && last.role === 'user') last.blocks.push(block);
+          else {
+            messages.push({ role: 'user', messageId: null, uuid: null, timestamp: ts, blocks: [block] });
+            if (ts != null && (!inUserPrompt || !activeStartedAt)) activeStartedAt = ts;
+            inUserPrompt = true;
+          }
+          break;
+        }
         const t = grokChunkText(update.content);
         if (!t) break;
         messages.push({ role: 'user', messageId: null, uuid: null, timestamp: ts, blocks: promptTextBlocks(t) });
@@ -4011,12 +4473,17 @@ function scanGrokLines(lines, since, turnSeed, startLine = 0) {
         inUserPrompt = true;
         // update._meta.modelId is set on the user chunk (not params._meta).
         const um = update._meta;
-        if (um && typeof um.modelId === 'string' && um.modelId) model = um.modelId;
+        if (um && typeof um.modelId === 'string' && um.modelId) { model = um.modelId; agyModelSeen = true; }
         break;
       }
       case 'agent_message_chunk': {
         const t = grokChunkText(update.content);
         if (!t) break;
+        // The model call failed and agy said so in the answer's place.
+        if (agy && AGY_ERROR_RE.test(t)) {
+          assistantMessage(ts).blocks.push(agyErrorBlock(t));
+          break;
+        }
         pushMergeable(assistantMessage(ts), 'text', t);
         break;
       }
@@ -4029,6 +4496,23 @@ function scanGrokLines(lines, since, turnSeed, startLine = 0) {
       case 'tool_call': {
         const toolCallId = update.toolCallId;
         if (!toolCallId) break;
+        if (agy) {
+          // A second tool_call for an id (a replay written twice, or an id already
+          // emitted in an earlier window) must not draw a second row.
+          if (toolCalls.has(toolCallId) || (seedToolIds && seedToolIds.has(toolCallId))) break;
+          const call = agyMergeUpdate(null, update);
+          const block = agyToolUseBlock(toolCallId, call);
+          const msg = assistantMessage(ts);
+          msg.blocks.push(block);
+          const entry = { block, resultEmitted: false, call };
+          toolCalls.set(toolCallId, entry);
+          // A replayed call is one frame that already holds its ending.
+          if (TERMINAL_TOOL_STATUSES.has(call.status)) {
+            entry.resultEmitted = true;
+            msg.blocks.push(agyToolResultBlock(toolCallId, call, block.name));
+          }
+          break;
+        }
         const meta = update._meta && update._meta['x.ai/tool'];
         const block = grokToolUseBlock(toolCallId, update.title, update.rawInput, meta);
         assistantMessage(ts).blocks.push(block);
@@ -4048,16 +4532,36 @@ function scanGrokLines(lines, since, turnSeed, startLine = 0) {
             // a second tool_use; just track it so the result logic below can
             // fold/emit against a null block.
             entry = { block: null, resultEmitted: Boolean(seedResultIds && seedResultIds.has(toolCallId)) };
+            // What the row above this window was named, so the ending below is
+            // read as that tool's (a command's output is unwrapped, an edit's is not).
+            const known = agy && seedCalls && seedCalls[toolCallId];
+            if (known && typeof known === 'object') {
+              entry.name = typeof known.name === 'string' ? known.name : '';
+              if (typeof known.kind === 'string' && known.kind) entry.call = { kind: known.kind };
+            }
           } else {
             // A genuine orphan: no preceding tool_call in this scan window
             // AND no record of this id from any earlier window either (a
             // ?since delta starting mid-call with no seed) — synthesize a
             // stub so the update still has somewhere to fold into.
-            const block = grokToolUseBlock(toolCallId, update.title, update.rawInput, update._meta && update._meta['x.ai/tool']);
+            const block = agy ? agyToolUseBlock(toolCallId, update)
+              : grokToolUseBlock(toolCallId, update.title, update.rawInput, update._meta && update._meta['x.ai/tool']);
             assistantMessage(ts).blocks.push(block);
             entry = { block, resultEmitted: false };
           }
           toolCalls.set(toolCallId, entry);
+        }
+        if (agy) {
+          // Every frame may add something (the diff arrives with the ending), so the
+          // row is refilled from the union. No row to refill when it was emitted in
+          // an earlier window: the result below still reads this frame's own output.
+          entry.call = agyMergeUpdate(entry.call, update);
+          if (entry.block) agyFillToolBlock(entry.block, entry.call);
+          if (TERMINAL_TOOL_STATUSES.has(entry.call.status) && !entry.resultEmitted) {
+            entry.resultEmitted = true;
+            assistantMessage(ts).blocks.push(agyToolResultBlock(toolCallId, entry.call, entry.block ? entry.block.name : entry.name || ''));
+          }
+          break;
         }
         const block = entry.block;
         // Fold rawInput only if the tool_use didn't already carry one (the
@@ -4104,11 +4608,52 @@ function scanGrokLines(lines, since, turnSeed, startLine = 0) {
         // No block to render, but this is where the CLI writes the turn's
         // usage breakdown (input/output/cache). Occupancy still prefers
         // lastTotalTokens over usage.inputTokens (see grokUsage).
-        if (update.usage && typeof update.usage === 'object') lastUsage = update.usage;
+        if (update.usage && typeof update.usage === 'object') {
+          lastUsage = update.usage;
+          if (agy) agyNoteTurn(update.usage);
+        }
+        // The turn is over: what its edits changed is known, and its restore row
+        // (above this window) has to say so.
+        if (agy && agyCheckpointStale(agyCheckpointOpen)) agyRewrites = true;
         break;
       default:
         break; // unrecognized sessionUpdate kind (e.g. available_commands_update) — ignore, don't crash
     }
+  }
+
+  for (const cp of agyCheckpointRows) {
+    const files = [...cp.files];
+    if (!files.length) {
+      const at = messages.indexOf(cp.row);
+      if (at >= 0) messages.splice(at, 1);
+      continue;
+    }
+    cp.row.blocks[0].files = files.slice(0, 60);
+    cp.row.blocks[0].fileCount = files.length;
+  }
+  // What the next window needs to read like the whole file: plain JSON, because
+  // it also rides in the browser's cursor token (lib/cloud/transcript-cursor.js).
+  let agyState = null;
+  if (agy) {
+    agyState = {};
+    if (model) agyState.model = model;
+    if (agySaid) agyState.said = agySaid;
+    const cp = agyCheckpointOpen;
+    if (cp) agyState.cp = { id: cp.id, root: cp.root, files: [...cp.files], editIds: [...cp.editIds], shown: cp.row ? cp.files.size : cp.shown };
+    const calls = {};
+    let open = 0;
+    for (const [id, entry] of toolCalls) {
+      if (entry.resultEmitted) continue;
+      const name = entry.block ? entry.block.name : entry.name || '';
+      const kind = entry.call && typeof entry.call.kind === 'string' ? entry.call.kind : entry.block && entry.block.toolKind ? entry.block.toolKind : '';
+      if (name || kind) { calls[id] = { name, kind }; open += 1; }
+    }
+    if (seedCalls) {
+      for (const [id, c] of Object.entries(seedCalls)) {
+        if (!toolCalls.has(id) && open < 64) { calls[id] = c; open += 1; }
+      }
+    }
+    if (open) agyState.calls = calls;
   }
 
   const totalLines = startLine + (lastLineBad ? lines.length - 1 : lines.length);
@@ -4125,11 +4670,13 @@ function scanGrokLines(lines, since, turnSeed, startLine = 0) {
   return {
     messages,
     totalLines,
-    turnState: { turnId, toolIds, resultIds },
+    turnState: agy ? { turnId, toolIds, resultIds, agy: agyState } : { turnId, toolIds, resultIds },
     activeStartedAt,
     lastTotalTokens,
     lastUsage,
-    model,
+    // A model only carried in from an earlier window is not this window's news.
+    model: model === modelFromSeed && !agyModelSeen ? null : model,
+    ...(agy ? { agy: true, contextWindow: lastContextWindow, agyTotal, rewrites: agyRewrites } : {}),
   };
 }
 
@@ -4137,11 +4684,14 @@ function finishGrokParse(scan, since, reset) {
   const { messages, truncatedHead, truncatedTurns } = capHead(scan.messages);
   const result = { messages, totalLines: scan.totalLines, reset, truncatedHead, turnState: scan.turnState };
   if (truncatedHead) result.truncatedTurns = truncatedTurns;
-  const usage = grokUsage(scan.lastUsage, scan.lastTotalTokens, null);
+  const usage = scan.agy ? agyUsage(scan.lastUsage, scan.lastTotalTokens, scan.contextWindow)
+    : grokUsage(scan.lastUsage, scan.lastTotalTokens, null);
   if (since === 0 || reset) {
     result.activeStartedAt = scan.activeStartedAt || null;
     result.model = scan.model || null;
     result.usage = usage;
+    // The whole file was read, so the sum is the chat's. A window's sum is not.
+    if (scan.agy) result.cumulativeUsage = scan.agyTotal || null;
   } else {
     // Deltas: forward usage/model whenever this window saw them so an open
     // session's context strip updates without a reopen (mirrors Codex).
@@ -4159,6 +4709,24 @@ function parseGrokUpdatesText(text, since = 0, turnSeed = null) {
   let reset = false;
   if (needsRescan(scan, since)) {
     scan = scanGrokUpdatesText(text, 0, null);
+    reset = true;
+  }
+  return finishGrokParse(scan, since, reset);
+}
+
+// The same parse over Antigravity's journal (lib/antigravity-journal.js): Grok's
+// envelope, read with the `agy` switch. Same `?since`/turnSeed/reset semantics.
+function scanAntigravityText(text, since, turnSeed) {
+  const lines = String(text).split('\n');
+  if (lines.length && lines[lines.length - 1] === '') lines.pop();
+  return scanGrokLines(lines, since, turnSeed, 0, true);
+}
+
+function parseAntigravityUpdatesText(text, since = 0, turnSeed = null) {
+  let scan = scanAntigravityText(text, since, turnSeed);
+  let reset = false;
+  if (needsRescan(scan, since)) {
+    scan = scanAntigravityText(text, 0, null);
     reset = true;
   }
   return finishGrokParse(scan, since, reset);
@@ -4325,6 +4893,26 @@ function previewWindow(messages, preview, cap = 0) {
   return out;
 }
 
+// Can previewWindow cut, from this TAIL of a file, the window it would cut from
+// the whole of it? A tail is cut by bytes (lib/tail-read.js), so it can start
+// anywhere, and "fifteen messages parsed" says nothing about where: the last
+// fifteen of a chat whose turn began at the seventeenth are a window that
+// starts inside that turn, with its prompt, its first tool row and its footer
+// all above the cut (QA 2026-12-09, a steered run: the card read 7s for a 14s
+// turn and "Worked for 15s" was missing until Load earlier). Yes when the
+// prompt the window anchors on is in the tail, or when the tail alone is
+// already past `cap`, where the whole file would be cut to the plain tail too.
+// The reader of the tail widens it until this says yes.
+function tailAnchored(messages, preview, cap = 0) {
+  if (!(preview > 0)) return true;
+  const n = Array.isArray(messages) ? messages.length : 0;
+  if (n < preview) return false;
+  for (let i = n - preview; i >= 0; i -= 1) {
+    if (isUserPromptMessage(messages[i])) return true;
+  }
+  return cap > 0 && n > cap;
+}
+
 // The backwards companion to previewWindow: the `limit` messages ENDING at
 // absolute index `before` (exclusive) — one page of scroll-back history. This is
 // what replaced the "load earlier" fetch of the ENTIRE transcript: the parse is
@@ -4431,10 +5019,29 @@ function finishPartialPreview(parsed, { startLine = 0, whole = true, preview = 0
   if (out.promptContext) out.promptContext = { ...out.promptContext, index: null };
   out.cwd = parsed.currentCwd || parsed.cwd || null;
   out.cumulativeUsage = null;
+  // The tail's first request is not the chat's first.
+  if (out.usage && out.usage.baseTokens) { out.usage = { ...out.usage }; delete out.usage.baseTokens; }
   return out;
 }
 
+// The newest token count in a rollout's tail, for a native Codex chat: thread/read
+// and thread/turns/list carry no usage, so a chat opened between turns had no
+// reading. -> { usage, cumulativeUsage } | null
+function rolloutTailUsage(text) {
+  const lines = String(text || '').split('\n');
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    if (!lines[i].includes('"token_count"')) continue;
+    let rec;
+    try { rec = JSON.parse(lines[i]); } catch { continue; }
+    const p = rec && rec.payload;
+    if (!p || p.type !== 'token_count' || !p.info) continue; // a limits-only count has no info
+    return { usage: codexUsage(p.info), cumulativeUsage: codexCumulativeUsage(p.info) };
+  }
+  return null;
+}
+
 module.exports = {
+  rolloutTailUsage,
   inputDescription,
   parseTranscript, parseRollout, readRolloutRaw, isSyntheticUserText, stripTeammateText, inputPreview, isCodexRejection,
   finishPartialPreview,
@@ -4442,7 +5049,7 @@ module.exports = {
   // chat opens the same length on either product. earlierWindow is its backwards
   // companion: one bounded page of scroll-back above an absolute message index.
   splitUploadBlock,
-  previewWindow, earlierWindow, PREVIEW_PROMPT_LOOKBACK, SEED_ANCHOR_CAP, OPEN_ANCHOR_CAP, PROMPT_CONTEXT_CHARS,
+  previewWindow, tailAnchored, earlierWindow, PREVIEW_PROMPT_LOOKBACK, SEED_ANCHOR_CAP, OPEN_ANCHOR_CAP, PROMPT_CONTEXT_CHARS,
   // What a paint may carry: no inline images, no oversized block (see above).
   capPreviewBlocks, PREVIEW_TEXT_MAX,
   // Byte-source seam (Phase 12 relay): parse from in-memory bytes instead of a path.
@@ -4460,6 +5067,9 @@ module.exports = {
   createSubagentUsageTally, addSubagentUsage,
   // Grok Build engine (ACP session/update stream).
   parseGrokUpdatesText,
+  // Antigravity: the journal Termdeck writes in that same envelope, and the one
+  // tool mapping the live translator (lib/antigravity-events.js) shares with it.
+  parseAntigravityUpdatesText, agyToolParts,
   // Canonical sticky-turn-id extractor and terminal tool-call statuses — the
   // single source of truth lib/grok-events.js's live path reuses instead of
   // hand-copying (was two "keep in sync" comments pointing at each other).

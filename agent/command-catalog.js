@@ -207,7 +207,7 @@ async function readPlugins(claudeDir, state, cwd) {
 // input at all: they are joined here from the agent's own constant, they are
 // extension-gated, and readFrontmatter refuses the token by basename anyway.
 function sourcesFor(engine, dirs) {
-  const { cwd, claudeDir, codexHome, grokDir } = dirs;
+  const { cwd, claudeDir, codexHome, grokDir, geminiDir, home } = dirs;
   const out = [];
   const project = (rel, scope = 'project') => { if (cwd) out.push({ parent: path.join(cwd, rel), scope }); };
 
@@ -230,6 +230,18 @@ function sourcesFor(engine, dirs) {
     project('.agents');
     out.push({ parent: grokDir, scope: 'user' });
     out.push({ parent: claudeDir, scope: 'user' });
+    return out;
+  }
+
+  if (engine === 'antigravity') {
+    // What the owner wrote: a workspace's .agents, then the two user folders agy
+    // reads (~/.gemini/config and ~/.agents). Read without `confined()` for Grok's
+    // reason above: fixed paths joined here, no request input, and nothing but
+    // commands/ and skills/ frontmatter is opened. Antigravity's built-in commands
+    // (/goal, /plan, /compact, ...) are not files, so they are not found here.
+    project('.agents');
+    out.push({ parent: path.join(geminiDir, 'config'), scope: 'user' });
+    out.push({ parent: path.join(home, '.agents'), scope: 'user' });
     return out;
   }
 
@@ -297,9 +309,11 @@ async function addSkills(skills, state) {
 // client (agent/capabilities.js). A Codex catalog that cannot be read from it
 // falls back to the walk: a palette with guessed rows beats an empty one.
 async function readCatalog(opts = {}) {
-  const engine = ['claude', 'codex', 'grok'].includes(opts.engine) ? opts.engine : 'claude';
-  const home = os.homedir();
+  const engine = ['claude', 'codex', 'grok', 'antigravity'].includes(opts.engine) ? opts.engine : 'claude';
+  const home = opts.home || os.homedir();
   const dirs = {
+    home,
+    geminiDir: opts.geminiDir || path.join(home, '.gemini'),
     cwd: typeof opts.cwd === 'string' && opts.cwd ? opts.cwd : null,
     claudeDir: opts.claudeDir || process.env.CLAUDE_CONFIG_DIR || path.join(home, '.claude'),
     codexHome: opts.codexHome || process.env.CODEX_HOME || path.join(home, '.codex'),
@@ -319,6 +333,17 @@ async function readCatalog(opts = {}) {
     if (src.plugins) { await readPlugins(src.plugins, state, dirs.cwd); continue; }
     if (src.skillsOnly) { await readSkills(path.join(src.parent, src.skillsOnly), src.scope, state); continue; }
     await readPair(src.parent, src.scope, state);
+  }
+
+  // Antigravity announces its commands on every session (available_commands_update):
+  // the built-ins and the skills it found, with agy's own descriptions. The agent
+  // keeps the newest list (opts.agyCommands); it fills in what the walk above did
+  // not find, so a project's own file still wins over agy's copy of the same name.
+  if (engine === 'antigravity' && Array.isArray(opts.agyCommands)) {
+    for (const c of opts.agyCommands.slice(0, MAX_COMMANDS)) {
+      if (!c || typeof c.name !== 'string' || !c.name) continue;
+      add(state, { name: clip(c.name, 120), aliases: [], description: clip(c.description), argumentHint: null, scope: 'user', source: 'builtin' });
+    }
   }
 
   return { entries: [...state.byName.values()], truncated: state.truncated, root: dirs.cwd, engine };

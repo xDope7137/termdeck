@@ -49,7 +49,9 @@ function cleanProjects(ctx, list) {
 async function handle(op, payload, ctx) {
   const p = payload && typeof payload === 'object' ? payload : {};
   const name = OPS.has(op) ? op : 'list';
-  const engine = p.engine === 'codex' || p.engine === 'grok' ? p.engine : 'claude';
+  // Antigravity has no backend here yet. Named so it is refused below, where the
+  // fallback would answer with Claude's servers under another engine's name.
+  const engine = p.engine === 'codex' || p.engine === 'grok' || p.engine === 'antigravity' ? p.engine : 'claude';
   const impl = ENGINES[engine];
   if (!impl) throw fail(`${engine} extensions are not supported yet`, 'NOT_SUPPORTED');
   const exe = ctx.exes ? ctx.exes[engine] : null;

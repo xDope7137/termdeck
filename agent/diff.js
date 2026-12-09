@@ -252,7 +252,57 @@ async function listWorktrees(cwd) {
   return { git: true, cwd, root, worktrees: parseWorktreeList(r.stdout) };
 }
 
+// A new worktree for a chat whose engine has no worktree feature of its own
+// (Antigravity; machine-host.startNew). The SAME artifact Claude Code's
+// `--worktree <name>` makes, so everything that already understands those reads
+// this one too (lib/project-path.js groups the chat under its repo, the New chat
+// page sees it as a checkout): <repo>/.claude/worktrees/<name> on a new branch
+// worktree-<name> from HEAD, with /.claude/worktrees/ in .git/info/exclude so
+// it never shows in `git status`. Nothing else in the repo changes.
+//
+// -> { path, branch, root } or throws with a sentence a person can act on.
+const WORKTREE_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,39}$/;
+function worktreeName(name) {
+  if (typeof name === 'string' && name.trim()) {
+    const n = name.trim().toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^[^a-z0-9]+/, '').slice(0, 40).replace(/[^a-z0-9]+$/, '');
+    if (WORKTREE_NAME_RE.test(n) && !n.includes('..') && !n.endsWith('.lock')) return n;
+    throw Object.assign(new Error('That worktree name cannot be used. Use letters, digits, dots and dashes.'), { code: 'BAD_WORKTREE' });
+  }
+  return `chat-${require('crypto').randomBytes(3).toString('hex')}`;
+}
+
+async function addWorktree(cwd, name) {
+  const fail = (message, code) => Object.assign(new Error(message), { code });
+  const root = await repoRoot(cwd);
+  if (!root) throw fail('This folder is not in a git repository, so a worktree cannot be made for it.', 'NOT_GIT');
+  const head = await git(root, ['rev-parse', '--verify', '--quiet', 'HEAD']);
+  if (head.err) throw fail('This repository has no commits yet, so there is nothing to branch a worktree from.', 'NO_COMMITS');
+  const n = worktreeName(name);
+  const path = require('path');
+  const fs = require('fs');
+  const dir = path.join(root, '.claude', 'worktrees', n);
+  const branch = `worktree-${n}`;
+  if (fs.existsSync(dir)) throw fail(`A worktree named ${n} already exists in this repository.`, 'WORKTREE_EXISTS');
+  const taken = await git(root, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]);
+  if (!taken.err) throw fail(`The branch ${branch} already exists in this repository.`, 'WORKTREE_EXISTS');
+  const add = await git(root, ['worktree', 'add', '-b', branch, dir, 'HEAD']);
+  if (add.err) throw fail(`git could not make the worktree: ${(add.stderr || add.err.message || '').trim().split('\n').pop()}`, 'WORKTREE_FAILED');
+  // Keep it out of `git status`, as Claude Code does: the repo's own exclude file,
+  // never the tracked .gitignore.
+  const common = await git(root, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
+  const gitDir = !common.err && common.stdout.trim() ? common.stdout.trim() : path.join(root, '.git');
+  try {
+    const file = path.join(gitDir, 'info', 'exclude');
+    const cur = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+    if (!cur.split(/\r?\n/).some((l) => l.trim() === '/.claude/worktrees/' || l.trim() === '.claude/worktrees/')) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.appendFileSync(file, `${cur && !cur.endsWith('\n') ? '\n' : ''}/.claude/worktrees/\n`);
+    }
+  } catch { /* status shows the folder; the worktree still works */ }
+  return { path: dir, branch, root };
+}
+
 // parseNumstat is exported for lib/git-checkpoint.js, which reads the same
 // `--numstat` output between two checkpoint commits. ONE parser: a second copy
 // would drift on the binary-file `-` case, which is the only interesting one.
-module.exports = { collectDiff, repoRoot, readBranch, listWorktrees, parseWorktreeList };
+module.exports = { collectDiff, repoRoot, readBranch, listWorktrees, parseWorktreeList, addWorktree, worktreeName };

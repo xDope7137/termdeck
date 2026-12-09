@@ -180,7 +180,7 @@ function usageEvent(tokenUsage) {
   const total = usageNumbers(tokenUsage.total);
   if (!last && !total) return null;
   const ev = { type: 'usage', ...(last || {}) };
-  if (last && last.inputTokens != null) ev.contextTokens = last.inputTokens;
+  if (last && last.inputTokens != null) ev.contextTokens = last.totalTokens ?? last.inputTokens + (last.outputTokens || 0);
   const cw = contextWindowOf(tokenUsage);
   if (cw != null) ev.contextWindow = cw;
   if (total) ev.total = total;

@@ -21,6 +21,17 @@ const crypto = require('crypto');
 // together; a checkpoint would otherwise be looked for under the wrong tree.
 const CLAUDE_DIR = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
 
+// The CLI's file-writing tools: the only writes its file history backs up.
+const EDIT_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
+
+// A record the person typed (lib/transcript.js isUserPromptMessage, on the raw
+// record): text, not a tool result.
+function isPrompt(r) {
+  const c = r.message && r.message.content;
+  if (typeof c === 'string') return !!c.trim();
+  return Array.isArray(c) && c.some((b) => b && b.type === 'text' && typeof b.text === 'string' && b.text.trim());
+}
+
 function backupPathFor(sessionId, absPath, version) {
   const hash = crypto.createHash('sha256').update(absPath).digest('hex').slice(0, 16);
   return path.join(CLAUDE_DIR, 'file-history', sessionId, `${hash}@v${version}`);
@@ -70,6 +81,15 @@ function resolveCheckpoint(jsonlPath, sessionId, cwd, messageId) {
     return b;
   };
   let seenSnapshot = false;
+  // A snapshot lists every file tracked so far in the chat, carried into each
+  // later turn, and re-editing a tracked file writes no delta. So a snapshot's
+  // file is only this checkpoint's when an edit tool in the same turn wrote it
+  // (bugreports #2); otherwise a stopped turn, or one that only answered, would
+  // offer to overwrite the chat's older files. Same rule as the viewer's row
+  // (lib/transcript.js editTouched), so the preview lists what the row counts.
+  let prompt = null; // uuid of the prompt whose turn is open
+  const idTurn = new Map(); // checkpoint id -> uuid of its turn's prompt
+  const edits = new Map(); // prompt uuid -> paths its edit tools wrote
   for (const line of text.split('\n')) {
     if (!cwd && line.includes('"cwd"')) {
       try {
@@ -77,11 +97,26 @@ function resolveCheckpoint(jsonlPath, sessionId, cwd, messageId) {
         if (typeof r.cwd === 'string' && r.cwd) cwd = r.cwd;
       } catch {}
     }
-    if (!line.includes('file-history-')) continue;
+    const turnLine = line.includes('"user"') || line.includes('"tool_use"');
+    if (!turnLine && !line.includes('file-history-')) continue;
     let r;
     try {
       r = JSON.parse(line);
     } catch {
+      continue;
+    }
+    if (r.type === 'user' && !r.isSidechain && r.uuid && isPrompt(r)) {
+      prompt = r.uuid;
+      if (wanted.has(r.uuid)) idTurn.set(r.uuid, r.uuid); // an id naming a prompt is that turn
+      continue;
+    }
+    if (r.type === 'assistant' && !r.isSidechain) {
+      for (const b of (r.message && Array.isArray(r.message.content) ? r.message.content : [])) {
+        const p = b && b.type === 'tool_use' && EDIT_TOOLS.has(b.name) && b.input && (b.input.file_path || b.input.notebook_path);
+        if (typeof p !== 'string' || !p) continue;
+        if (!edits.has(prompt)) edits.set(prompt, []);
+        edits.get(prompt).push(p);
+      }
       continue;
     }
     if (r.type === 'file-history-snapshot') {
@@ -89,27 +124,36 @@ function resolveCheckpoint(jsonlPath, sessionId, cwd, messageId) {
       if (wanted.has(mid) && r.snapshot && r.snapshot.trackedFileBackups) {
         bucket(mid).snap = r.snapshot; // later records — snapshot updates — supersede
         seenSnapshot = true;
+        if (!idTurn.has(mid)) idTurn.set(mid, prompt);
       }
       continue;
     }
     if (r.type === 'file-history-delta') {
       const mid = r.snapshotMessageId || r.messageId;
       if (!wanted.has(mid) || !r.trackingPath || !r.backup) continue;
+      if (!idTurn.has(mid)) idTurn.set(mid, prompt);
       // Lowest version for a path wins — a file edited twice in one turn is backed
       // up once per edit, and the checkpoint restores the state at turn start.
       const deltas = bucket(mid).deltas;
       const prior = deltas.get(r.trackingPath);
       if (prior && prior.version <= r.backup.version) continue;
-      deltas.set(r.trackingPath, { version: r.backup.version, dir: r.backup.realParentDir || null });
+      // No backup name at the first version: the file did not exist before this
+      // turn wrote it, so there is nothing to put back (it is reported, not deleted).
+      deltas.set(r.trackingPath, { version: r.backup.version, dir: r.backup.realParentDir || null, created: r.backup.backupFileName === null });
     }
   }
   if (!byId.size) return null;
 
   const entries = new Map(); // relPath -> { version, dir }
-  for (const { snap, deltas } of byId.values()) {
+  for (const [id, { snap, deltas }] of byId) {
     const own = new Map();
+    const wrote = (edits.get(idTurn.get(id)) || []).map((p) => path.resolve(cwd || '', p));
     for (const [relPath, meta] of Object.entries((snap && snap.trackedFileBackups) || {})) {
-      own.set(relPath, { version: meta && meta.version, dir: null });
+      const dir = (meta && typeof meta.realParentDir === 'string' && meta.realParentDir) || null;
+      const abs = path.resolve(dir || cwd || '', relPath);
+      const tail = path.sep + path.normalize(relPath).replace(/^[.][\\/]/, '');
+      if (!wrote.some((w) => w === abs || (!path.isAbsolute(relPath) && w.endsWith(tail)))) continue;
+      own.set(relPath, { version: meta && meta.version, dir });
     }
     // Deltas are the fresher record of the same checkpoint, so they win — and a
     // delta carries realParentDir, which a snapshot entry never does.
@@ -121,7 +165,7 @@ function resolveCheckpoint(jsonlPath, sessionId, cwd, messageId) {
       // may have been the delta that knows where the file really lives.
       if (!prior) entries.set(relPath, { ...meta });
       else if (prior.version == null || (meta.version != null && meta.version < prior.version)) {
-        entries.set(relPath, { version: meta.version, dir: meta.dir || prior.dir || null });
+        entries.set(relPath, { version: meta.version, dir: meta.dir || prior.dir || null, created: !!meta.created });
       } else if (!prior.dir && meta.dir) prior.dir = meta.dir;
     }
   }
@@ -133,7 +177,7 @@ function resolveCheckpoint(jsonlPath, sessionId, cwd, messageId) {
     const absPath = path.isAbsolute(relPath) ? relPath : path.resolve(base, relPath);
     const version = meta.version;
     const backupPath = version != null ? backupPathFor(sessionId, absPath, version) : null;
-    out.push({ relPath, absPath, version, backupPath, exists: !!backupPath && fs.existsSync(backupPath) });
+    out.push({ relPath, absPath, version, backupPath, exists: !!backupPath && fs.existsSync(backupPath), created: !!meta.created });
   }
   return out;
 }
@@ -148,7 +192,7 @@ function restoreCheckpoint(jsonlPath, sessionId, cwd, messageId, { dryRun = fals
   for (const f of files) {
     const entry = { relPath: f.relPath, absPath: f.absPath, version: f.version };
     if (!f.exists) {
-      skipped.push({ ...entry, reason: 'no backup on disk' });
+      skipped.push({ ...entry, reason: f.created ? 'created by this turn' : 'no backup on disk' });
       continue;
     }
     if (!dryRun) {

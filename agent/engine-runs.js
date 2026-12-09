@@ -56,6 +56,12 @@ const { createEventLog, droppable = () => false } = require('./engine-events');
 const { createClaudeTranslator, turnStarting } = require('./claude-events');
 const { createCodexTranslator } = require('./codex-events');
 const { createGrokTranslator } = require('./grok-events');
+// Guarded: an agent that pulled this file before the two Antigravity files landed
+// keeps every other engine; an Antigravity turn is refused until they arrive.
+let agyEvents; try { agyEvents = require('./antigravity-events'); } catch { agyEvents = null; }
+let agyJournal; try { agyJournal = require('./antigravity-journal'); } catch { agyJournal = null; }
+// Optional: an agent without it runs Antigravity turns with no restore points.
+let agyCheckpoints; try { agyCheckpoints = require('./agy-checkpoints'); } catch { agyCheckpoints = null; }
 // Guarded: an agent that pulled this file before the native harness's three files
 // (codex-harness.js, codex-rpc.js, codex-turn.js) landed keeps the legacy one.
 let codexHarnessLib; try { codexHarnessLib = require('./codex-harness'); } catch { codexHarnessLib = null; }
@@ -168,6 +174,30 @@ const DEFAULTS = {
   // session/cancel has no ack: how long the prompt gets to settle before the child
   // is taken for wedged and killed.
   grokAbortWatchdogMs: 15_000,
+  // Antigravity: one `agy acp` per chat. A control call's budget (initialize,
+  // authenticate, session/new|resume, the option setters); session/load replays the
+  // whole chat and gets a work budget; session/prompt is a turn and has none.
+  agyRpcMs: 45_000,
+  agyLoadMs: 3 * 60 * 1000,
+  agyAbortWatchdogMs: 15_000,
+  // A chat's child stays warm this long after its last turn (a follow-up skips the
+  // 2 to 6 s start), and at most this many idle ones are kept (about 250 MB each).
+  agyIdleMs: 5 * 60 * 1000,
+  agyMaxIdle: 3,
+  // Importing chats made outside Termdeck: the least gap between two passes, how
+  // many chats one pass replays, and how soon the next follows while more wait.
+  agySyncMinMs: 5 * 60 * 1000,
+  agyImportMax: 25,
+  agyImportAgainMs: 20_000,
+  // A chat touched this recently is probably open in a terminal right now; it is
+  // imported on a later pass instead of being opened under its user.
+  agyImportQuietMs: 2 * 60 * 1000,
+  // How long a failed `agy models` (signed out, or no such command) stands.
+  agyModelsRetryMs: 30 * 1000,
+  // How long a turn waits for its restore point (lib/agy-checkpoints.js). One that
+  // is not ready by then is dropped rather than taken late: a snapshot that might
+  // already hold the turn's first edit would restore to the wrong moment.
+  agyCheckpointMs: 3000,
 };
 
 // What the master may ask the shared Codex child outside a turn. Everything else
@@ -177,6 +207,7 @@ const CODEX_RPC = new Set(['model/list', 'config/read', 'account/rateLimits/read
 // request_user_input tool errors instead of asking.
 const CODEX_ARGS = ['app-server', '-c', 'features.default_mode_request_user_input=true'];
 const GROK_ARGS = ['agent', 'stdio'];
+const AGY_ARGS = ['acp'];
 // An npm install on Windows puts a .cmd shim on PATH, and a .cmd only runs through
 // cmd.exe. `shell: true` joined the argv with spaces and no quoting, so an allowed-tool
 // rule such as `Bash(x & calc.exe)` ran calc, and an ordinary `Bash(npm run test:*)` or a
@@ -406,6 +437,7 @@ function createRunRegistry(opts = {}) {
   function start(spec) {
     if (spec && spec.engine === 'codex') return nativeOn() ? startCodexNative(spec) : startCodex(spec);
     if (spec && spec.engine === 'grok') return startGrok(spec);
+    if (spec && spec.engine === 'antigravity') return startAntigravity(spec);
     const { engine, exe, args = [], cwd = null, env = process.env, content, thinking = null, sessionId = null, resumed = false, permissionMode = null, model = null } = spec;
     const adapter = ADAPTERS[engine];
     if (!adapter) throw refuse(`no run adapter for engine ${engine}`, 'BAD_ENGINE');
@@ -1220,6 +1252,7 @@ function createRunRegistry(opts = {}) {
   async function rpc(spec) {
     const { method, params, timeoutMs } = spec;
     if (spec.engine === 'grok') return grokRpc(spec);
+    if (spec.engine === 'antigravity') return agyRpc(spec);
     if (spec.engine !== 'codex') throw refuse(`no rpc for engine ${spec.engine}`, 'BAD_ENGINE');
     if (!CODEX_RPC.has(method)) throw refuse(`codex ${method} is not allowed here`, 'BAD_RUN');
     if (!spec.exe) throw refuse('codex is not installed on this machine', 'BAD_ENGINE');
@@ -1239,6 +1272,7 @@ function createRunRegistry(opts = {}) {
   // one when it started). Running turns are interrupted first, then it goes.
   function recycle(engine) {
     if (engine === 'grok') return grokRecycle();
+    if (engine === 'antigravity') return agyRecycle();
     // Native: a promise, settled once the old server is gone (agent/codex-harness.js).
     if (engine === 'codex' && nativeOn()) return harness.recycle();
     if (engine !== 'codex' || !codex || codex.exited) return false;
@@ -1426,6 +1460,7 @@ function createRunRegistry(opts = {}) {
 
   function sharedInterrupt(run) {
     if (run.native) return run.tr.interrupt();
+    if (run.antigravity) return agyInterrupt(run);
     return run.grok ? grokInterrupt(run) : codexInterrupt(run);
   }
 
@@ -1589,11 +1624,740 @@ function createRunRegistry(opts = {}) {
     return undefined;
   }
 
+  /* ---------------- Antigravity: one `agy acp` per chat, a run per prompt ---------------- */
+
+  // Unlike Grok's one shared child, each chat gets its own: `agy acp` holds a
+  // session/prompt open for as long as anything it started is still running, and
+  // the only cure for one that will not end is killing its process, which must not
+  // take the machine's other chats with it. A child stays warm for follow-ups and
+  // is reaped when idle. History is the journal this file writes next to each turn
+  // (lib/antigravity-journal.js): agy's own store is SQLite and is never read.
+
+  const agyAll = new Set();       // every live child
+  const agyBySession = new Map(); // sessionId -> the child holding that chat
+  let agyCatalogue = null;        // { availableModels, configModels, currentModelId, contextWindow }
+  let agyCommands = null;         // the newest available_commands_update, [{ name, description }]
+  let agySync = { running: null, lastAt: 0, again: null };
+
+  const agyLive = () => [...agyAll].filter((s) => !s.exited);
+  // The journal is history, not the turn: a write that fails (a full disk, a folder
+  // removed under it) must not take the run, or the agent, down with it.
+  const agyLog = (server, fn) => { if (server && server.journal) { try { fn(server.journal); } catch {} } };
+  // Whether agy turned out to be signed in, for the machine card (capabilities.js
+  // antigravityLogin reads it). Only a session call can tell.
+  let agyLoginSeen = null;
+  function agyNoteLogin(root, loggedIn, authMethod) {
+    const key = `${loggedIn}:${authMethod || ''}`;
+    if (!root || agyLoginSeen === key) return;
+    agyLoginSeen = key;
+    try {
+      const fs = require('fs');
+      const file = require('path').join(require('path').dirname(root), 'login.json');
+      fs.mkdirSync(require('path').dirname(file), { recursive: true });
+      fs.writeFileSync(`${file}.tmp`, JSON.stringify({ loggedIn, authMethod: authMethod || null }));
+      fs.renameSync(`${file}.tmp`, file);
+    } catch {}
+  }
+  const agyReady = () => !!(agyEvents && agyJournal);
+
+  function agyNoteCatalogue(server, res, root) {
+    const models = res && res.models;
+    const opts = res && Array.isArray(res.configOptions) ? res.configOptions : null;
+    if (!models && !opts) return;
+    const modelOpt = opts && opts.find((o) => o && o.id === 'model');
+    const next = {
+      availableModels: models && Array.isArray(models.availableModels) ? models.availableModels.map((m) => ({ modelId: m.modelId, name: m.name || m.modelId })) : (agyCatalogue && agyCatalogue.availableModels) || [],
+      configModels: modelOpt && Array.isArray(modelOpt.options) ? modelOpt.options.map((o) => ({ value: o.value, name: o.name || o.value })) : (agyCatalogue && agyCatalogue.configModels) || null,
+      currentModelId: (models && models.currentModelId) || (agyCatalogue && agyCatalogue.currentModelId) || null,
+      contextWindow: server.contextWindow || (agyCatalogue && agyCatalogue.contextWindow) || null,
+      // The account's plan ("Google AI Pro"), which agent/limits.js puts on the quota.
+      tier: agyTier(res) || (agyCatalogue && agyCatalogue.tier) || null,
+      // The slash commands agy announced (available_commands_update), for the catalogue.
+      commands: agyCommands || (agyCatalogue && agyCatalogue.commands) || null,
+    };
+    if (!next.availableModels.length) return;
+    agyCatalogue = next;
+    agySaveCatalogue(root);
+  }
+
+  function agyTier(res) {
+    const t = res && res._meta && res._meta.antigravity && res._meta.antigravity.tier;
+    return t && typeof t.name === 'string' && t.name ? { name: t.name.slice(0, 60), id: typeof t.id === 'string' ? t.id.slice(0, 60) : null } : null;
+  }
+
+  // agy announces its commands (built-ins like /goal and /compact, and every skill)
+  // on each session it opens. Only names and one-line descriptions are kept, capped,
+  // and only when the set changed.
+  function agyNoteCommands(server, list) {
+    if (!Array.isArray(list)) return;
+    const commands = list
+      .filter((c) => c && typeof c.name === 'string' && /^[A-Za-z0-9][\w:.-]{0,63}$/.test(c.name))
+      .slice(0, 200)
+      .map((c) => ({ name: c.name, description: typeof c.description === 'string' ? c.description.slice(0, 300) : '' }));
+    if (!commands.length) return;
+    agyCommands = commands;
+    // The announcement lands before session/new's reply is handled, so on a first
+    // run there is no catalogue yet: agyNoteCatalogue picks agyCommands up then.
+    const base = agyCatalogue || agyLoadCatalogue(server.spec.sessionsRoot);
+    if (!base) return;
+    if (JSON.stringify(base.commands || null) === JSON.stringify(commands)) { agyCatalogue = base; return; }
+    agyCatalogue = { ...base, commands };
+    agySaveCatalogue(server.spec.sessionsRoot);
+  }
+
+  // Kept beside the journals so a restarted agent can answer the model list without
+  // opening a chat (a probe session would leave an empty conversation behind).
+  const agyCatalogueFile = (root) => (root ? require('path').join(require('path').dirname(root), 'models.json') : null);
+  function agySaveCatalogue(root) {
+    const file = agyCatalogueFile(root);
+    if (!file || !agyCatalogue) return;
+    try {
+      const fs = require('fs');
+      fs.mkdirSync(require('path').dirname(file), { recursive: true });
+      fs.writeFileSync(`${file}.tmp`, JSON.stringify(agyCatalogue));
+      fs.renameSync(`${file}.tmp`, file);
+    } catch {}
+  }
+  function agyLoadCatalogue(root) {
+    const file = agyCatalogueFile(root);
+    if (!file) return null;
+    try {
+      const c = JSON.parse(require('fs').readFileSync(file, 'utf8'));
+      return c && Array.isArray(c.availableModels) && c.availableModels.length ? c : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function agySpawn(spec, cwd) {
+    let child;
+    try {
+      child = spawnFn(spec.exe, AGY_ARGS, { cwd: cwd || spec.home || undefined, env: spec.env || process.env, shell: /\.(cmd|bat)$/i.test(spec.exe), detached: process.platform !== 'win32' });
+    } catch (e) {
+      throw refuse(e.message, 'SPAWN_FAILED');
+    }
+    const server = {
+      engine: 'antigravity',
+      child,
+      pid: child.pid ?? null,
+      exited: false,
+      pending: new Map(),  // our rpc id -> { resolve, reject, timer }
+      nextId: 1,
+      init: null,
+      sessionId: null,
+      opened: false,       // the session is open on this child (new, resumed or loaded)
+      run: null,           // the run serving the current prompt
+      journal: null,
+      lastPromptId: null,  // work after a turn's end is journalled under its last id
+      used: null,          // usage_update.used: context occupancy
+      contextWindow: null, // usage_update.size
+      collect: null,       // an import's replay frames (agySyncPass)
+      spec,
+      timers: { idle: null },
+      idleSince: null,
+      stderr: [],
+    };
+    agyAll.add(server);
+    child.stdin.on('error', () => {});
+    // A streaming decoder: a multi-byte character split across two chunks would
+    // otherwise come out as two replacement characters.
+    const decoder = new (require('string_decoder').StringDecoder)('utf8');
+    let buf = '';
+    child.stdout.on('data', (chunk) => {
+      buf += decoder.write(chunk);
+      let nl;
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, nl);
+        buf = buf.slice(nl + 1);
+        if (!line.trim()) continue;
+        let m;
+        try { m = JSON.parse(line); } catch { continue; } // a sign-in hint or other plain text
+        agyRoute(server, m);
+      }
+    });
+    child.stderr.on('data', (d) => {
+      server.stderr.push(redact(d));
+      if (server.stderr.length > 50) server.stderr.shift();
+    });
+    const onGone = (code, error) => {
+      if (server.exited) return;
+      server.exited = true;
+      agyAll.delete(server);
+      if (server.sessionId && agyBySession.get(server.sessionId) === server) agyBySession.delete(server.sessionId);
+      clearTimeout(server.timers.idle);
+      const tail = server.stderr.join('').trim();
+      const why = redact((error || `agy acp exited${code != null ? ` (code ${code})` : ''}`) + (tail ? `\n\nstderr:\n${tail.slice(-2000)}` : ''));
+      for (const [, p] of server.pending) { clearTimeout(p.timer); p.reject(Object.assign(new Error(why), { code: 'AGY_EXITED' })); }
+      server.pending.clear();
+      const run = server.run;
+      if (run && !run.finishedAt) agyApply(run, run.tr.exit({ error: why }));
+      agyLog(server, (j) => j.close());
+    };
+    child.on('exit', (code) => onGone(code, null));
+    child.on('error', (e) => onGone(null, e && e.message));
+    server.init = agyRequest(server, 'initialize', {
+      protocolVersion: 1,
+      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+      clientInfo: { name: 'termdeck', title: 'Termdeck', version: AGENT_VERSION },
+    });
+    server.init.catch(() => {});
+    return server;
+  }
+
+  function agyWrite(server, msg) {
+    if (server.exited) return false;
+    try { server.child.stdin.write(JSON.stringify(msg) + '\n'); return true; } catch { return false; }
+  }
+
+  // timeoutMs null = no budget (session/prompt only). A control call that times out
+  // kills the child: it is this chat's alone.
+  function agyRequest(server, method, params, timeoutMs = cfg.agyRpcMs) {
+    const id = server.nextId++;
+    return new Promise((resolve, reject) => {
+      const t = timeoutMs ? timer(() => {
+        server.pending.delete(id);
+        reject(Object.assign(new Error(`agy ${method} timed out after ${timeoutMs}ms`), { code: 'AGY_RPC_TIMEOUT' }));
+        if (!server.exited) kill(server.child, 'SIGKILL');
+      }, timeoutMs) : null;
+      server.pending.set(id, { resolve, reject, timer: t });
+      if (!agyWrite(server, { jsonrpc: '2.0', id, method, params })) {
+        clearTimeout(t);
+        server.pending.delete(id);
+        reject(Object.assign(new Error('agy acp is not running'), { code: 'AGY_DOWN' }));
+      }
+    });
+  }
+
+  const agyErr = (e) => redact((e && e.message) || 'unknown error');
+  const agyNeedsAuth = (e) => !!e && (e.rpcCode === -32000 || /authentication required/i.test(e.message || ''));
+
+  // agy uses a Gemini API key only when its own settings say so (modelProvider
+  // "gemini"); a key that merely sits in the environment is not a sign-in.
+  function agyKeyMode(spec) {
+    const env = spec.env || process.env;
+    if (!env.GEMINI_API_KEY) return false;
+    try {
+      const file = require('path').join(spec.home || require('os').homedir(), '.gemini', 'antigravity-cli', 'settings.json');
+      return JSON.parse(require('fs').readFileSync(file, 'utf8')).modelProvider === 'gemini';
+    } catch {
+      return false;
+    }
+  }
+
+  // A session call, signed in on the way if that is all it lacked.
+  async function agySessionCall(server, method, params, timeoutMs = cfg.agyRpcMs) {
+    const root = server.spec && server.spec.sessionsRoot;
+    try {
+      const res = await agyRequest(server, method, params, timeoutMs);
+      agyNoteLogin(root, true, server.keyAuth ? 'gemini-api-key' : 'google');
+      return res;
+    } catch (e) {
+      if (!agyNeedsAuth(e)) throw e;
+      if (!agyKeyMode(server.spec)) {
+        agyNoteLogin(root, false, null);
+        throw Object.assign(new Error('Antigravity is not signed in on this machine. Sign in from Settings, Machines (or run `agy` on the machine once).'), { code: 'AGY_AUTH' });
+      }
+      await agyRequest(server, 'authenticate', { methodId: 'gemini-api-key' });
+      server.keyAuth = true;
+      const res = await agyRequest(server, method, params, timeoutMs);
+      agyNoteLogin(root, true, 'gemini-api-key');
+      return res;
+    }
+  }
+
+  const AGY_JOURNALLED = new Set(['agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'tool_call_update']);
+
+  function agyRoute(server, m) {
+    if (m.id !== undefined && !m.method) {
+      const p = server.pending.get(m.id);
+      if (!p) return;
+      server.pending.delete(m.id);
+      clearTimeout(p.timer);
+      if (m.error) p.reject(Object.assign(new Error(m.error.message || 'agy error'), { code: 'AGY_RPC', rpcCode: m.error.code, data: m.error.data }));
+      else p.resolve(m.result);
+      return;
+    }
+    const params = m.params || {};
+    const run = server.run && !server.run.finishedAt ? server.run : null;
+    if (m.method && m.id !== undefined) {
+      if (!run) {
+        // Nobody is on this chat to answer: work a finished turn left running asks
+        // into the void, and gets a refusal rather than a hang.
+        const options = Array.isArray(params.options) ? params.options : null;
+        agyWrite(server, m.method === 'session/request_permission' && options
+          ? { jsonrpc: '2.0', id: m.id, result: { outcome: { outcome: 'cancelled' } } }
+          : { jsonrpc: '2.0', id: m.id, error: { code: -32000, message: 'No active Termdeck run for this session' } });
+        return;
+      }
+      agyApply(run, run.tr.request(m.method, params, m.id));
+      return;
+    }
+    const update = params.update;
+    if (!m.method || !update || typeof update.sessionUpdate !== 'string') return;
+    if (update.sessionUpdate === 'available_commands_update') { agyNoteCommands(server, update.availableCommands); return; }
+    if (server.collect) { server.collect.push(m); return; }
+    if (update.sessionUpdate === 'usage_update') {
+      if (Number.isFinite(update.used)) server.used = update.used;
+      if (Number.isFinite(update.size) && update.size > 0) {
+        server.contextWindow = update.size;
+        if (agyCatalogue && agyCatalogue.contextWindow !== update.size) { agyCatalogue.contextWindow = update.size; agySaveCatalogue(server.spec.sessionsRoot); }
+      }
+    }
+    if (update.sessionUpdate === 'session_info_update' && typeof update.title === 'string' && update.title) {
+      agyLog(server, (j) => j.summary({ title: update.title }));
+    }
+    // The journal takes a turn's frames, and whatever a finished turn's background
+    // work still says (agy answers again by itself when such a task ends): that is
+    // written under the last turn so it is not lost, and no run is invented for it.
+    const prompting = run && run.prompting;
+    if (AGY_JOURNALLED.has(update.sessionUpdate) && (prompting || (!run && server.lastPromptId))) {
+      agyLog(server, (j) => j.update(update, { promptId: prompting ? run.promptId : server.lastPromptId, totalTokens: server.used, contextWindow: server.contextWindow }));
+    }
+    if (!run) return;
+    agyTrackExec(run, update);
+    agyApply(run, run.tr.notification(m));
+  }
+
+  // The command line of an execute call in flight, for reapExecs.
+  function agyTrackExec(run, update) {
+    const id = update.toolCallId;
+    if (!id || (update.sessionUpdate !== 'tool_call' && update.sessionUpdate !== 'tool_call_update')) return;
+    const raw = update.rawInput && typeof update.rawInput === 'object' ? update.rawInput : null;
+    const command = raw && (raw.CommandLine || raw.command);
+    if (command && (update.kind === 'execute' || run.execs.has(id))) run.execs.set(id, String(command));
+    if (['completed', 'failed', 'error', 'cancelled'].includes(update.status)) run.execs.delete(id);
+  }
+
+  function agyApply(run, r) {
+    for (const w of r.writes) agyWrite(run.proc, w);
+    emitAll(run, r.events);
+    if (r.ended) agyFinished(run, r.journal || null);
+  }
+
+  function agyFinished(run, closing) {
+    if (run.finishedAt) return;
+    run.finishedAt = now();
+    clearTimeout(run.timers.orphan);
+    clearTimeout(run.timers.watchdog);
+    const server = run.proc;
+    if (server.run === run) server.run = null;
+    if (run.prompting) {
+      agyLog(server, (j) => {
+        // The last usage_update lands after the turn's final chunk, so the closing
+        // line is the only one that can carry the occupancy the turn ended on.
+        j.turnCompleted({ promptId: run.promptId, stopReason: (closing && closing.stopReason) || 'error', usage: (closing && closing.usage) || null, totalTokens: server.used, contextWindow: server.contextWindow });
+        j.summary({});
+      });
+    }
+    scheduleRetain(run);
+    agyIdle(server);
+  }
+
+  function agyFail(run, message, detail = null) {
+    if (run.finishedAt) return;
+    agyApply(run, run.tr.fail(message, detail));
+  }
+
+  // The chat's child goes quiet: keep it for a follow-up, but not forever and not
+  // too many of them.
+  function agyIdle(server) {
+    clearTimeout(server.timers.idle);
+    if (server.exited) return;
+    // No chat ever opened on it (the start failed before a session existed): nothing to keep warm.
+    if (!server.sessionId) return agyReap(server);
+    server.idleSince = now();
+    server.timers.idle = timer(() => { if (!server.run) agyReap(server); }, cfg.agyIdleMs);
+    const idle = agyLive().filter((s) => !s.run && s.idleSince != null).sort((a, b) => a.idleSince - b.idleSince);
+    while (idle.length > cfg.agyMaxIdle) agyReap(idle.shift());
+  }
+
+  // Closing stdin is agy's own clean exit; the signals are for one that ignores it.
+  function agyReap(server) {
+    clearTimeout(server.timers.idle);
+    if (server.exited) return;
+    if (server.sessionId && agyBySession.get(server.sessionId) === server) agyBySession.delete(server.sessionId);
+    try { server.child.stdin.end(); } catch {}
+    timer(() => { if (!server.exited) kill(server.child, 'SIGTERM'); }, 2000);
+    timer(() => { if (!server.exited) kill(server.child, 'SIGKILL'); }, 2000 + cfg.killGraceMs);
+  }
+
+  // session/cancel is a notification: the prompt then resolves `cancelled`. One that
+  // does not settle has its child killed, which ends this chat's turn and no other.
+  function agyInterrupt(run) {
+    run.abortRequested = true;
+    run.tr.abort();
+    if (run.finishedAt || run.proc.exited) return;
+    if (!run.sessionKey || !run.prompting) return; // prepare sees the flag before the prompt goes out
+    reapExecs(run);
+    agyWrite(run.proc, { jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: run.sessionKey } });
+    clearTimeout(run.timers.watchdog);
+    run.timers.watchdog = timer(() => {
+      if (!run.finishedAt && !run.proc.exited) kill(run.proc.child, 'SIGKILL');
+    }, cfg.agyAbortWatchdogMs);
+  }
+
+  const agyPromptText = (content) => (Array.isArray(content) ? content : [])
+    .map((b) => (b && b.type === 'text' && typeof b.text === 'string' ? b.text : ''))
+    .filter(Boolean)
+    .join('\n');
+
+  // The project as it is before a turn, or null: not a git repo, no git, or not
+  // ready in cfg.agyCheckpointMs (then it is dropped, never written late).
+  function agyCheckpoint(cwd) {
+    if (!agyCheckpoints || !cwd) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      let done = false;
+      const t = timer(() => { if (!done) { done = true; resolve(null); } }, cfg.agyCheckpointMs);
+      agyCheckpoints.snapshot(cwd).then((r) => r, () => null).then((r) => {
+        if (done) return;
+        done = true;
+        clearTimeout(t);
+        resolve(r);
+      });
+    });
+  }
+
+  // The image blocks of a prompt (checked on the master, lib/image-check.js), for the journal.
+  const agyPromptImages = (content) => (Array.isArray(content) ? content : []).filter((b) => b && b.type === 'image' && typeof b.data === 'string');
+
+  // One session/prompt, as the turn's opening or as a steer. Only the newest
+  // request's answer ends the run: agy resolves the one before it at once.
+  function agyPrompt(run, content) {
+    const server = run.proc;
+    const seq = ++run.promptSeq;
+    agyRequest(server, 'session/prompt', { sessionId: run.sessionKey, prompt: content }, null)
+      .then((result) => {
+        if (run.finishedAt) return;
+        agyApply(run, run.tr.promptResolved(result, { superseded: seq !== run.promptSeq }));
+      })
+      .catch((e) => { if (seq === run.promptSeq) agyFail(run, agyErr(e)); });
+  }
+
+  // A message for a running turn. agy takes it as part of that turn; in the journal
+  // and in the stream it opens a new bubble after the user's new line.
+  function agySteer(run, content) {
+    if (run.finishedAt || run.proc.exited) throw refuse('the turn is over', 'NO_RUN');
+    if (!run.prompting) throw refuse('the turn has not started yet; the message waits for it', 'STEER_BUSY');
+    const blocks = typeof content === 'string' ? [{ type: 'text', text: content }] : content;
+    const text = agyPromptText(blocks);
+    const images = agyPromptImages(blocks);
+    if (!text.trim() && !images.length) throw refuse('a steer needs message text', 'BAD_RUN');
+    const server = run.proc;
+    const promptId = randomUUID();
+    agyApply(run, run.tr.steered(promptId));
+    run.promptId = promptId;
+    server.lastPromptId = promptId;
+    agyLog(server, (j) => j.user(text, { modelId: run.model || undefined, images }));
+    agyPrompt(run, blocks);
+    return { ok: true };
+  }
+
+  // spec: { runId?, exe, env, home, sessionsRoot, sessionId (or null for a new chat),
+  //   cwd, content (the ACP prompt blocks), model, effort, modeId, permissionMode }
+  function startAntigravity(spec) {
+    const { content, sessionId = null, cwd = null, permissionMode = null, model = null } = spec;
+    if (!agyReady()) throw refuse('this agent is still updating; Antigravity turns start once it has', 'BAD_ENGINE');
+    if (!Array.isArray(content) || !content.length) throw refuse('a run needs message content', 'BAD_RUN');
+    if (!spec.exe) throw refuse('agy is not installed on this machine', 'BAD_ENGINE');
+    const runId = spec.runId || randomUUID();
+    if (runs.has(runId)) throw refuse(`run ${runId} already exists`, 'BAD_RUN');
+    let server = sessionId ? agyBySession.get(sessionId) : null;
+    if (server && server.exited) server = null;
+    if (server && server.run && !server.run.finishedAt) throw refuse('A turn is already running for this session', 'BUSY');
+    if (!server) server = agySpawn(spec, cwd);
+    else { server.spec = spec; clearTimeout(server.timers.idle); server.idleSince = null; }
+    const run = {
+      runId,
+      proc: server,
+      shared: true, // the run owns no process: the chat's child outlives it
+      antigravity: true,
+      sessionKey: sessionId,
+      execs: new Map(), // toolCallId -> command line of an execute call in flight (reapExecs)
+      prompting: false,
+      promptId: null,
+      promptSeq: 0,
+      model,
+      tr: taped(agyEvents.createAntigravityTranslator({ sessionId }), cfg.tapeDir, 'antigravity', runId, { sessionId }),
+      log: createEventLog({ runId, sessionId, limit: cfg.logLimit, now }),
+      subs: new Set(),
+      finishedAt: null,
+      nextRunId: null,
+      abortRequested: false,
+      timers: { orphan: null, retain: null, watchdog: null },
+      startedAt: now(),
+    };
+    runs.set(runId, run);
+    server.run = run;
+    const started = { type: 'run.started', engine: 'antigravity' };
+    if (model) started.model = model;
+    if (cwd) started.cwd = cwd;
+    if (permissionMode) started.permissionMode = permissionMode;
+    push(run, started);
+    if (Number.isFinite(server.pid)) push(run, { type: 'run.process', pid: server.pid });
+    armOrphan(run);
+    agyPrepare(run, spec).catch((e) => agyFail(run, (e && e.message) || 'Antigravity could not start the turn', e && e.code ? { code: e.code } : null));
+    return { runId, pid: server.pid };
+  }
+
+  async function agyPrepare(run, spec) {
+    const server = run.proc;
+    const { cwd = null, content, model = null, effort = null, modeId = null } = spec;
+    try {
+      await server.init;
+    } catch (e) {
+      return agyFail(run, `Could not start agy: ${agyErr(e)}`, { code: 'AGY_INIT_FAILED' });
+    }
+    let sessionId = run.sessionKey;
+    let res = null;
+    if (!sessionId) {
+      try {
+        res = await agySessionCall(server, 'session/new', { cwd, mcpServers: [] });
+      } catch (e) {
+        return agyFail(run, e.code === 'AGY_AUTH' ? e.message : `Could not start an Antigravity chat: ${agyErr(e)}`, { code: e.code === 'AGY_AUTH' ? 'AGY_AUTH' : 'AGY_NEW_FAILED' });
+      }
+      sessionId = res && res.sessionId;
+      if (!sessionId) return agyFail(run, 'session/new returned no sessionId', { code: 'AGY_RPC' });
+      run.sessionKey = sessionId;
+    } else if (!server.opened) {
+      // resume reopens the chat without replaying it. An older build without it
+      // gets load, whose replay the translator ignores (nothing is prompting yet).
+      try {
+        res = await agySessionCall(server, 'session/resume', { sessionId, cwd, mcpServers: [] });
+      } catch (e) {
+        if (e.code === 'AGY_AUTH') return agyFail(run, e.message, { code: 'AGY_AUTH' });
+        if (e.rpcCode === -32002) return agyFail(run, 'This chat is no longer in Antigravity on this machine', { code: 'AGY_SESSION_MISSING' });
+        if (server.exited) return agyFail(run, `Could not reopen the Antigravity chat: ${agyErr(e)}`, { code: 'AGY_LOAD_FAILED' });
+        try {
+          res = await agySessionCall(server, 'session/load', { sessionId, cwd, mcpServers: [] }, cfg.agyLoadMs);
+        } catch (e2) {
+          return agyFail(run, e2.rpcCode === -32002 ? 'This chat is no longer in Antigravity on this machine' : `Could not reopen the Antigravity chat: ${agyErr(e2)}`, { code: e2.rpcCode === -32002 ? 'AGY_SESSION_MISSING' : 'AGY_LOAD_FAILED' });
+        }
+      }
+    }
+    if (!server.opened) {
+      server.opened = true;
+      server.sessionId = sessionId;
+      agyBySession.set(sessionId, server);
+    }
+    agyNoteCatalogue(server, res, spec.sessionsRoot);
+    if (run.abortRequested) return agyFail(run, 'Stopped before the turn began');
+
+    // The model does not stick to a chat across reopenings (it falls back to the
+    // account default), so it is set every turn. A refusal is told, not fatal: the
+    // turn then runs on whatever agy has.
+    let usedModel = model || null;
+    if (model) {
+      try {
+        await agyRequest(server, 'session/set_config_option', { sessionId, configId: 'model', value: String(model) });
+      } catch (e) {
+        usedModel = null;
+        push(run, { type: 'notice', level: 'warn', code: 'model-unavailable', message: `Antigravity would not switch to ${model}: ${agyErr(e)}` });
+      }
+    }
+    if (effort) {
+      try { await agyRequest(server, 'session/set_config_option', { sessionId, configId: 'thought_level', value: String(effort) }); } catch {}
+    }
+    if (modeId) {
+      try { await agyRequest(server, 'session/set_mode', { sessionId, modeId }); } catch {}
+    }
+    if (run.abortRequested) return agyFail(run, 'Stopped before the turn began');
+
+    if (!server.journal) {
+      try {
+        server.journal = agyJournal.openJournal({ root: spec.sessionsRoot, sessionId, now });
+      } catch (e) {
+        return agyFail(run, `Could not open the chat history file: ${agyErr(e)}`, { code: 'AGY_JOURNAL' });
+      }
+    }
+    const journal = server.journal;
+    const fresh = !spec.sessionId;
+    agyLog(server, (j) => j.summary({ cwd, ...(usedModel ? { model: usedModel } : {}), ...(effort ? { effort } : {}), ...(fresh ? { source: 'termdeck' } : {}) }));
+    agyApply(run, run.tr.bound(sessionId, { cwd, transcriptPath: journal.updatesPath, window: server.contextWindow || (agyCatalogue && agyCatalogue.contextWindow) || null }));
+    if (run.finishedAt) return undefined;
+    if (usedModel) push(run, { type: 'session.info', model: usedModel, ...(cwd ? { cwd } : {}) });
+    run.promptId = randomUUID();
+    server.lastPromptId = run.promptId;
+    const ck = await agyCheckpoint(cwd);
+    if (run.finishedAt) return undefined;
+    if (run.abortRequested) return agyFail(run, 'Stopped before the turn began');
+    if (ck) agyLog(server, (j) => j.checkpoint({ checkpointId: run.promptId, tree: ck.tree, root: ck.root }));
+    agyLog(server, (j) => j.user(agyPromptText(content), { modelId: usedModel || undefined, images: agyPromptImages(content) }));
+    run.prompting = true;
+    agyApply(run, run.tr.prompting(run.promptId));
+    agyPrompt(run, content);
+    return undefined;
+  }
+
+  // `agy models` prints "slug  Label" lines and needs no chat. Signed out, it says
+  // so and the catalogue stays empty.
+  function agyModelsCli(spec) {
+    return new Promise((resolve) => {
+      let child;
+      try {
+        child = spawnFn(spec.exe, ['models'], { cwd: spec.home || undefined, env: spec.env || process.env, shell: /\.(cmd|bat)$/i.test(spec.exe) });
+      } catch {
+        return resolve(null);
+      }
+      let text = '';
+      const done = (v) => { clearTimeout(t); resolve(v); };
+      const t = timer(() => { kill(child, 'SIGKILL'); done(null); }, cfg.agyRpcMs);
+      child.stdout.on('data', (d) => { text += d; });
+      child.stderr.on('data', () => {});
+      child.on('error', () => done(null));
+      child.on('exit', (code) => {
+        if (code !== 0) return done(null);
+        const models = parseAgyModels(text);
+        done(models.length ? models : null);
+      });
+    });
+  }
+
+  const agyModelsTry = { at: 0, running: null };
+
+  // The out-of-turn door: the model catalogue, and the import of outside chats.
+  async function agyRpc(spec) {
+    if (!spec.exe) throw refuse('agy is not installed on this machine', 'BAD_ENGINE');
+    if (spec.method === 'modelState') {
+      if (!agyCatalogue) agyCatalogue = agyLoadCatalogue(spec.sessionsRoot);
+      // `agy models` takes seconds to say it is signed out, and the picker asks on
+      // every open: one call at a time, and a failed one is not repeated at once.
+      if (!agyCatalogue && !(agyModelsTry.at && now() - agyModelsTry.at < cfg.agyModelsRetryMs)) {
+        if (!agyModelsTry.running) {
+          agyModelsTry.running = agyModelsCli(spec).finally(() => { agyModelsTry.running = null; agyModelsTry.at = now(); });
+        }
+        const models = await agyModelsTry.running;
+        if (models && !agyCatalogue) { agyCatalogue = { availableModels: models, configModels: null, currentModelId: null, contextWindow: null }; agySaveCatalogue(spec.sessionsRoot); }
+      }
+      return { result: agyCatalogue || { availableModels: [], configModels: null, currentModelId: null, contextWindow: null }, pid: null };
+    }
+    if (spec.method === 'syncSessions') return { result: await agySyncSessions(spec), pid: null };
+    throw refuse(`antigravity ${spec.method} is not allowed here`, 'BAD_RUN');
+  }
+
+  // Chats made in the agy terminal UI or an editor: session/list names them and
+  // session/load replays one, which lib/antigravity-journal.js writes as a journal.
+  // Rate limited here, so the master may ask as often as it likes.
+  function agySyncSessions(spec, force = false) {
+    if (!agyReady()) return Promise.resolve({ listed: 0, imported: 0, skipped: 0 });
+    if (agySync.running) return agySync.running;
+    if (!force && agySync.lastAt && now() - agySync.lastAt < cfg.agySyncMinMs) return Promise.resolve({ listed: 0, imported: 0, skipped: 0, throttled: true });
+    agySync.lastAt = now();
+    clearTimeout(agySync.again);
+    agySync.running = agySyncPass(spec)
+      .catch((e) => ({ listed: 0, imported: 0, skipped: 0, error: agyErr(e), ...(e && e.code === 'AGY_AUTH' ? { signedOut: true } : {}) }))
+      .then((r) => {
+        agySync.running = null;
+        if (r.backlog) agySync.again = timer(() => { agySyncSessions(spec, true).catch(() => {}); }, cfg.agyImportAgainMs);
+        return r;
+      });
+    return agySync.running;
+  }
+
+  // A chat listed but not replayed yet has this beside its (empty) journal.
+  const agyPendingFile = (root, sessionId) => require('path').join(agyJournal.sessionDir(root, sessionId), '.import-pending');
+  // An imported journal is as old as the chat, not as old as the import: a file
+  // written just now would sort first and read as another client writing it.
+  function agyBackdate(root, sessionId, ms) {
+    if (!Number.isFinite(ms)) return;
+    try { require('fs').utimesSync(require('path').join(agyJournal.sessionDir(root, sessionId), 'updates.jsonl'), ms / 1000, ms / 1000); } catch {}
+  }
+
+  async function agySyncPass(spec) {
+    const fs = require('fs');
+    const root = spec.sessionsRoot;
+    if (!root) return { listed: 0, imported: 0, skipped: 0 };
+    const server = agySpawn(spec, spec.home);
+    const out = { listed: 0, imported: 0, skipped: 0 };
+    try {
+      await server.init;
+      const listed = [];
+      let cursor;
+      for (let page = 0; page < 20; page++) {
+        const res = await agySessionCall(server, 'session/list', cursor ? { cursor } : {});
+        for (const s of (res && res.sessions) || []) if (s && typeof s.sessionId === 'string') listed.push(s);
+        cursor = res && res.nextCursor;
+        if (!cursor) break;
+      }
+      out.listed = listed.length;
+      listed.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+      let replayed = 0;
+      for (const s of listed) {
+        const holder = agyBySession.get(s.sessionId);
+        if (holder && !holder.exited) { out.skipped += 1; continue; } // ours, live: its journal is being written
+        const summary = agyJournal.readSummary(root, s.sessionId);
+        const seen = summary && summary.termdeck && summary.termdeck.listUpdatedAt;
+        const pending = agyPendingFile(root, s.sessionId);
+        const stub = !!pending && fs.existsSync(pending);
+        if (seen && seen === s.updatedAt && !stub) { out.skipped += 1; continue; }
+        const at = Date.parse(s.updatedAt || '');
+        const busyElsewhere = Number.isFinite(at) && now() - at < cfg.agyImportQuietMs;
+        if (replayed >= cfg.agyImportMax || busyElsewhere) {
+          // Listed in the sidebar now, filled in by a later pass (the marker says so).
+          if (!summary) {
+            agyJournal.importReplay({ root, sessionId: s.sessionId, frames: [], listed: { title: s.title, cwd: s.cwd, updatedAt: s.updatedAt }, now });
+            try {
+              fs.mkdirSync(agyJournal.sessionDir(root, s.sessionId), { recursive: true });
+              fs.writeFileSync(pending, '');
+              fs.writeFileSync(require('path').join(agyJournal.sessionDir(root, s.sessionId), 'updates.jsonl'), '', { flag: 'a' });
+            } catch {}
+            agyBackdate(root, s.sessionId, at);
+          }
+          out.backlog = true;
+          continue;
+        }
+        replayed += 1;
+        server.collect = [];
+        let frames = null;
+        try {
+          await agySessionCall(server, 'session/load', { sessionId: s.sessionId, cwd: s.cwd || spec.home, mcpServers: [] }, cfg.agyLoadMs);
+          frames = server.collect;
+        } catch (e) {
+          if (server.exited) throw e;
+        } finally {
+          server.collect = null;
+        }
+        if (!frames) { out.skipped += 1; continue; }
+        const r = agyJournal.importReplay({ root, sessionId: s.sessionId, frames, listed: { title: s.title, cwd: s.cwd, updatedAt: s.updatedAt }, now });
+        try { fs.rmSync(pending, { force: true }); } catch {}
+        if (r && r.written && r.written !== 'unchanged') { out.imported += 1; agyBackdate(root, s.sessionId, at); } else out.skipped += 1;
+        try { await agyRequest(server, 'session/close', { sessionId: s.sessionId }, 10_000); } catch { if (server.exited) throw new Error('agy acp exited during the import'); }
+      }
+      return out;
+    } finally {
+      agyReap(server);
+    }
+  }
+
+  // A login switch is only read by a fresh child.
+  function agyRecycle() {
+    agyModelsTry.at = 0; // a catalogue that failed signed out is asked for again at once
+    agyLoginSeen = null; // a new sign-in is news; the next verdict is written again
+    const live = agyLive();
+    if (!live.length) return false;
+    for (const server of live) {
+      if (server.run && !server.run.finishedAt) agyInterrupt(server.run);
+      timer(() => agyReap(server), 500);
+    }
+    agyCatalogue = null;
+    return true;
+  }
+
+  function agyShutdown() {
+    clearTimeout(agySync.again);
+    for (const server of [...agyAll]) {
+      clearTimeout(server.timers.idle);
+      agyLog(server, (j) => j.close());
+      server.journal = null; // the exit that follows has nothing left to write to
+      if (!server.exited) kill(server.child, 'SIGKILL');
+    }
+  }
+
   // The shared children and their pids: the master tells its own app-server apart
   // from a terminal's by this when it reads who holds a thread.
   const servers = () => ({
     codex: nativeOn() ? harness.servers() : codex && !codex.exited ? { pid: codex.pid, threads: [...codex.threads.keys()] } : null,
     grok: grok && !grok.exited ? { pid: grok.pid, sessions: [...grok.sessions.keys()] } : null,
+    antigravity: agyLive().length ? { pids: agyLive().map((s) => s.pid), sessions: agyLive().map((s) => s.sessionId).filter(Boolean) } : null,
   });
 
   function need(runId) {
@@ -1624,6 +2388,7 @@ function createRunRegistry(opts = {}) {
     if (run.native) return run.tr.answer(requestId, decision);
     if (run.codex) return codexApply(run, run.tr.answer(requestId, decision));
     if (run.grok) return grokApply(run, run.tr.answer(requestId, decision));
+    if (run.antigravity) return agyApply(run, run.tr.answer(requestId, decision));
     apply(run, run.tr.answer(requestId, decision));
   }
 
@@ -1638,6 +2403,7 @@ function createRunRegistry(opts = {}) {
     if (run.codex) return codexSteer(run, content);
     // ACP has no mid-turn input: the master queues the message for the next turn.
     if (run.grok) throw refuse('Grok cannot take a message mid-turn', 'STEER_UNSUPPORTED');
+    if (run.antigravity) return agySteer(run, content);
     if (run.finishedAt || run.proc.exited) throw refuse('the turn is over', 'NO_RUN');
     // priority 'now' would abort the running sub-agents and discard their work
     // (lib/claude-events.js agentCalls). The master queues on this code instead.
@@ -1785,6 +2551,7 @@ function createRunRegistry(opts = {}) {
     if (harness) harness.shutdown();
     if (codex && !codex.exited) kill(codex.child, 'SIGKILL');
     if (grok && !grok.exited) kill(grok.child, 'SIGKILL');
+    agyShutdown();
     runs.clear();
   }
 
@@ -1796,6 +2563,18 @@ function createRunRegistry(opts = {}) {
     codexHarness: harness, get size() { return runs.size; } };
 }
 
+// `agy models` lists one model per line: its id, then its name. 1.5.22 padded the
+// id with spaces; 1.5.26 puts one tab between them. Either is a separator, a
+// single space is not (names have spaces), and the "Fetching..." banner has none.
+function parseAgyModels(text) {
+  const models = [];
+  for (const line of String(text || '').split('\n')) {
+    const m = /^\s*([a-z0-9][a-z0-9._-]*)(?:\t+\s*| {2,})(\S.*?)\s*$/i.exec(line);
+    if (m) models.push({ modelId: m[1], name: m[2] });
+  }
+  return models;
+}
+
 const registry = createRunRegistry();
 
-module.exports = { createRunRegistry, registry, DEFAULTS, restoredClaudeCost, killTree, cmdShimSpawn, checkClaudeArgs };
+module.exports = { createRunRegistry, registry, DEFAULTS, parseAgyModels, restoredClaudeCost, killTree, cmdShimSpawn, checkClaudeArgs };

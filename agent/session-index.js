@@ -33,6 +33,7 @@ const fsp = require('fs/promises');
 const path = require('path');
 const { randomUUID } = require('crypto');
 const { mapLimit } = require('./pool');
+const { ROLLOUT_RE, earlierRollouts } = require('./session-head');
 
 const STATE_VERSION = 1;
 // Per root, the newest this many files. indexScan's cap was 4000 in readdir
@@ -59,6 +60,9 @@ function headAsk(row, prev) {
     engine: row.engine,
     zst: !!row.zst,
     sizeBytes: row.sizeBytes,
+    // A rewound Codex thread's earlier rollouts, oldest first: its first prompt
+    // is in one of them (index-head.js codexCarriedTitle).
+    ...(row.engine === 'codex' && Array.isArray(row.bases) && row.bases.length ? { bases: row.bases } : {}),
     ...(row.engine === 'codex' && prev && 'codexTurn' in prev ? {
       prevCodexTurn: prev.codexTurn ?? null,
     } : {}),
@@ -241,11 +245,33 @@ function createSessionIndex(opts = {}) {
           else t.e.h.r = 0; // Codex has no record of it: the bytes are the answer
         }
       }
+      // A Codex thread's files, by thread id: a Rewind starts a new rollout, and
+      // the head of the newest is asked with the ones before it. Built only when
+      // a codex head is due.
+      const codexFiles = new Map();
+      if (st.roots.codex && top.some((t) => t.kind === 'codex')) {
+        for (const rel of st.roots.codex.files.keys()) {
+          const m = ROLLOUT_RE.exec(path.basename(rel));
+          if (!m) continue;
+          const id = m[1].toLowerCase();
+          if (!codexFiles.has(id)) codexFiles.set(id, []);
+          codexFiles.get(id).push(path.join(st.roots.codex.root, rel));
+        }
+      }
+      const basesOf = async (full) => {
+        const m = ROLLOUT_RE.exec(path.basename(full));
+        const siblings = m ? codexFiles.get(m[1].toLowerCase()) : null;
+        if (!siblings || siblings.length < 2) return [];
+        const out = [];
+        for (const p of earlierRollouts(full, siblings)) if (await confined(p)) out.push(p);
+        return out;
+      };
       await mapLimit(top, async ({ kind, rel, e, root }) => {
         const full = path.join(root, rel);
         if (!(await confined(full))) return;
         const prev = e.h ? { ...e.h, sizeBytes: e.h.s } : null;
-        const ask = headAsk({ path: full, engine: kind, zst: rel.endsWith('.zst'), sizeBytes: e.s }, prev);
+        const bases = kind === 'codex' ? await basesOf(full) : [];
+        const ask = headAsk({ path: full, engine: kind, zst: rel.endsWith('.zst'), sizeBytes: e.s, bases }, prev);
         const record = kind === 'codex' && records ? records.get(pathKey(full)) : null;
         let head = null;
         let fromRecord = false;
@@ -336,7 +362,7 @@ function createSessionIndex(opts = {}) {
       const list = [];
       for (const r of Array.isArray(roots) ? roots : []) {
         if (!r || typeof r.path !== 'string') continue;
-        const kind = r.kind === 'codex' || r.kind === 'grok' ? r.kind : 'claude';
+        const kind = r.kind === 'codex' || r.kind === 'grok' || r.kind === 'antigravity' ? r.kind : 'claude';
         if (!(await confined(r.path))) continue;
         list.push({ kind, root: path.resolve(r.path) });
       }

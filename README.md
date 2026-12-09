@@ -5,7 +5,7 @@
 ### The agents are running. Go live your life.
 
 **Web control plane for the coding-agent CLIs already on your machines.**
-Claude Code, OpenAI Codex CLI and Grok: one fleet board, every device, tool approvals on your phone.
+Claude Code, OpenAI Codex CLI, Google Antigravity and Grok: one fleet board, every device, tool approvals on your phone.
 
 [**termdeck.io**](https://termdeck.io?ref=github) · [Landing page](https://xdope7137.github.io/termdeck/) · [Install](#install) · [How it works](#how-it-works) · [FAQ](#faq)
 
@@ -14,7 +14,7 @@ Claude Code, OpenAI Codex CLI and Grok: one fleet board, every device, tool appr
 [![Commits](https://img.shields.io/badge/commits-3%2C056-e2611b?style=flat-square)](https://termdeck.io?ref=github)
 [![Deploys](https://img.shields.io/badge/production%20deploys-1%2C013-e2611b?style=flat-square)](https://termdeck.io?ref=github)
 [![Invariants](https://img.shields.io/badge/documented%20invariants-53-3f9142?style=flat-square)](docs/INVARIANTS.md)
-[![Engines](https://img.shields.io/badge/engines-Claude%20%C2%B7%20Codex%20%C2%B7%20Grok-1f2937?style=flat-square)](#three-engines-one-ui)
+[![Engines](https://img.shields.io/badge/engines-Claude%20%C2%B7%20Codex%20%C2%B7%20Antigravity%20%C2%B7%20Grok-1f2937?style=flat-square)](#four-engines-one-ui)
 [![Agent license](https://img.shields.io/badge/agent-MIT-1f2937?style=flat-square)](LICENSE)
 [![Instagram](https://img.shields.io/badge/instagram-%40termdeck-E4405F?style=flat-square&logo=instagram&logoColor=white)](https://instagram.com/termdeck)
 
@@ -45,7 +45,8 @@ This is the design, and it is the one claim a wrapper cannot copy.
 
 Termdeck does not run agents in its own sandbox and it does not keep its own copy of your
 conversations. It renders **the CLI's own session files, on your machine**:
-`~/.claude/projects/<slug>/<id>.jsonl`, `$CODEX_HOME/sessions`, `~/.grok`.
+`~/.claude/projects/<slug>/<id>.jsonl`, `$CODEX_HOME/sessions`, `~/.grok`. Antigravity keeps its
+history in a database only it reads, so the agent lists and loads those chats through `agy` itself.
 
 Three things fall out of that, for free:
 
@@ -58,17 +59,17 @@ Three things fall out of that, for free:
 
 <br />
 
-## Three engines, one UI
+## Four engines, one UI
 
-| | Claude Code | OpenAI Codex CLI | Grok |
-|---|:---:|:---:|:---:|
-| Render every past session | ● | ● | ● |
-| Drive turns from the browser | ● | ● | ● |
-| Inline tool approvals | ● | ● | ● |
-| Steer a running turn mid-flight | ● | ● | ○ |
-| Model + reasoning effort per turn | ● | ● | ● |
-| Native plan mode | ● | ● | ○ |
-| Resumable in its own CLI afterwards | ● | ● | ● |
+| | Claude Code | OpenAI Codex CLI | Antigravity | Grok |
+|---|:---:|:---:|:---:|:---:|
+| Render every past session | ● | ● | ● | ● |
+| Drive turns from the browser | ● | ● | ● | ● |
+| Inline tool approvals | ● | ● | ● | ● |
+| Steer a running turn mid-flight | ● | ● | ● | ○ |
+| Model + reasoning effort per turn | ● | ● | ● | ● |
+| Native plan mode | ● | ● | ● | ○ |
+| Restore to before a turn | ● | ● | ● | ○ |
 
 The engine is picked per chat. They share one sidebar, one composer and one permission
 card, so there is nothing new to learn when you switch. Codex chats are drawn from Codex's own turn
@@ -155,7 +156,7 @@ your machine                          termdeck.io
 │ │  runs    │           │            │                          │
 │ └────┬─────┘   (dial-out, TLS)      └───────────┬──────────────┘
 │      │ spawn                                    │
-│  claude / codex / grok                      your browser
+│  claude / codex / agy / grok                your browser
 └────────────────────────┘                    (phone, laptop, tablet)
 ```
 
@@ -197,6 +198,7 @@ The second one is the whole list of what a machine will answer.
 |---|:---:|:---:|:---:|
 | Claude Code | ● | ● | ● |
 | OpenAI Codex CLI | ● | ● | ○ |
+| Google Antigravity | ● | ○ | ○ |
 | Grok | ● | ○ | ○ |
 | Sees sessions it didn't start | ● | ○ | ○ |
 | Push approval to phone | ● | ● | ● |
@@ -206,7 +208,7 @@ The second one is the whole list of what a machine will answer.
 Anthropic's Remote Control is good and it comes with your Claude plan, if you run one engine and
 only the sessions you switch it on for. Happy is free, open source and end-to-end encrypted, for
 sessions you start through its wrapper. Termdeck is for every session, on every machine, in all
-three engines. Longer write-ups: [termdeck.io/vs](https://termdeck.io/vs?ref=github).
+four engines. Longer write-ups: [termdeck.io/vs](https://termdeck.io/vs?ref=github).
 
 <br />
 
@@ -235,7 +237,7 @@ it is tested.
 Yes, natively. The agent speaks the open `codex app-server` protocol, one shared server per machine
 (Codex 0.163.0 or newer). History is read from Codex itself and drawn in Codex's own turns and items,
 approval cards offer Codex's own decisions, and plan mode, steering, `/compact`, `/review`
-and rewinding are Codex's own operations. Claude Code and Grok sit in the same sidebar.
+and rewinding are Codex's own operations. Claude Code, Antigravity and Grok sit in the same sidebar.
 
 #### What can the agent actually touch?
 

@@ -142,6 +142,7 @@ function createPromptReader(transcript, { headBytes = HEAD_BYTES, tailBytes = TA
   const parse = (engine, text) => {
     if (engine === 'codex') return transcript.parseRolloutText(text);
     if (engine === 'grok') return transcript.parseGrokUpdatesText(text);
+    if (engine === 'antigravity') return transcript.parseAntigravityUpdatesText(text);
     return transcript.parseTranscriptText(text);
   };
   return async function read({ sources, historyFile = null, isProject = () => false }) {

@@ -1,6 +1,6 @@
 {
   "name": "termdeck-agent",
-  "version": "1.1.984",
+  "version": "1.1.1005",
   "description": "Connect a machine to Termdeck, the web UI for Claude Code, Codex and Grok CLI sessions. Installs, repairs and checks the Termdeck agent on macOS, Linux and Windows.",
   "keywords": [
     "termdeck",

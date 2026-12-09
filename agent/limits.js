@@ -36,6 +36,9 @@ const CACHE_MS = 2 * 60 * 1000;
 let cache = null; // { data, at } — Claude
 let codexCache = null; // { data, at }
 let grokCache = null; // { data, at }
+let agyCache = null; // { data, at }
+let agyFailAt = 0; // avoids re-spawning a signed-out or older agy on every read
+let agyGen = 0; // bumped on invalidation so an in-flight read is not cached
 // Keyed by BEARER, not global. It used to be one slot, which was fine while the
 // only caller was the active login. Reading a saved account's usage without
 // switching (accountUsage below) asks for several profiles in a row, and an
@@ -956,9 +959,220 @@ async function getGrokLimits() {
   }
 }
 
-async function getLimits() {
-  const [claude, codex, grok] = await Promise.all([getClaudeLimits(), getCodexLimits(), getGrokLimits()]);
-  return { claude, codex, grok };
+// ---- Antigravity (agy) ----
+//
+// `agy usage --json` reports account quota grouped by model family (e.g.
+// "Gemini Models", "Claude and GPT models"), each with remaining_fraction
+// (0-1 remaining) and reset_time. Unstarted windows arrive with the Unix epoch
+// ("1970-01-01T00:00:00Z"), which means no active reset countdown.
+
+let agyExeSource = null;
+function setAgyExe(exe) {
+  agyExeSource = exe || null;
+}
+function currentAgyExe() {
+  return (typeof agyExeSource === 'function' ? agyExeSource() : agyExeSource) || null;
+}
+
+// Shorter than the 10s 'limits' frame timeout so a hung agy never blocks
+// Claude, Codex or Grok from answering.
+const AGY_TIMEOUT_MS = 8000;
+
+function antigravityAccount(home = os.homedir()) {
+  try {
+    const file = path.join(home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
+    const obj = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const email = obj && typeof obj.id_token_email === 'string' && obj.id_token_email ? obj.id_token_email : null;
+    if (!email) return null;
+    return { id: `antigravity:${email}`, email };
+  } catch {
+    return null;
+  }
+}
+
+function shortAgyGroup(name) {
+  const s = String(name || '').trim();
+  if (!s) return '';
+  return s.replace(/\s+models$/i, '').replace(/\s+and\s+/gi, ' & ').trim();
+}
+
+function agyWindow(bucket) {
+  const w = String(bucket.window || '').trim().toLowerCase();
+  if (w === '5h') return { base: '5-hour', mins: 300 };
+  if (w === 'weekly' || w === '7d') return { base: 'Weekly', mins: 10080 };
+  if (w === 'daily' || w === '1d' || w === '24h') return { base: 'Daily', mins: 1440 };
+  if (w === 'monthly' || w === '30d') return { base: 'Monthly', mins: 43200 };
+  const hours = /^(\d+(?:\.\d+)?)h$/.exec(w);
+  if (hours) {
+    const h = Number(hours[1]);
+    return { base: `${h}-hour`, mins: Math.round(h * 60) };
+  }
+  const n = String(bucket.name || '').trim();
+  if (/five\s+hour|5\s*-?\s*hour/i.test(n)) return { base: '5-hour', mins: 300 };
+  if (/weekly/i.test(n)) return { base: 'Weekly', mins: 10080 };
+  if (/daily/i.test(n)) return { base: 'Daily', mins: 1440 };
+  if (/monthly/i.test(n)) return { base: 'Monthly', mins: 43200 };
+  return { base: n || String(bucket.id || 'Limit'), mins: null };
+}
+
+function agyUsedPercent(bucket) {
+  const rem = parseNum(bucket.remaining_fraction ?? bucket.remainingFraction);
+  if (rem != null) return Math.max(0, Math.min(100, Math.round((1 - rem) * 10000) / 100));
+  const used = parseNum(bucket.used_fraction ?? bucket.usedFraction);
+  if (used != null) return Math.max(0, Math.min(100, Math.round(used * 10000) / 100));
+  return normalizePercent(bucket);
+}
+
+function normalizeAntigravity(body, now = Date.now()) {
+  if (!body || typeof body !== 'object') return null;
+  if (body.status && body.status !== 'SUCCESS') return null;
+  const data = (body.command && body.command.data) || body.data || body;
+  const rawGroups = Array.isArray(data && data.groups) ? data.groups : null;
+  if (!rawGroups || !rawGroups.length) return null;
+
+  const groups = rawGroups.filter((g) => g && Array.isArray(g.buckets) && g.buckets.length);
+  if (!groups.length) return null;
+  const multi = groups.length > 1;
+  const out = [];
+  const seen = new Set();
+
+  for (const group of groups) {
+    const tag = multi ? shortAgyGroup(group.name) : '';
+    const parsed = [];
+    for (let i = 0; i < group.buckets.length; i++) {
+      const b = group.buckets[i];
+      if (!b || typeof b !== 'object') continue;
+      const percent = agyUsedPercent(b);
+      if (percent == null) continue;
+      const win = agyWindow(b);
+      const reset = parseTimestamp(b.reset_time ?? b.resetTime ?? b.resets_at ?? b.resetsAt);
+      const resetsAt = reset != null && reset > now ? new Date(reset).toISOString() : null;
+      const rawKey = (typeof b.id === 'string' && b.id.trim()) || `${tag ? `${tag.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-` : ''}${win.base.toLowerCase()}`;
+      if (seen.has(rawKey)) continue;
+      seen.add(rawKey);
+      const row = {
+        key: rawKey,
+        label: tag ? `${win.base} · ${tag}` : win.base,
+        percent,
+        resetsAt,
+        severity: 'normal',
+      };
+      if (win.mins != null) row.windowMinutes = win.mins;
+      parsed.push({ row, order: win.mins != null ? win.mins : Infinity, idx: i });
+    }
+    parsed.sort((a, b) => (a.order - b.order) || (a.idx - b.idx));
+    for (const item of parsed) out.push(item.row);
+  }
+
+  if (!out.length) return null;
+  return { plan: null, limits: out };
+}
+
+function parseAgyUsageOutput(text) {
+  const s = String(text || '').trim();
+  if (!s) return null;
+  try { return JSON.parse(s); } catch {}
+  const start = s.indexOf('{');
+  const end = s.lastIndexOf('}');
+  if (start >= 0 && end > start) {
+    try { return JSON.parse(s.slice(start, end + 1)); } catch {}
+  }
+  return null;
+}
+
+function readAntigravityUsage(exe, { spawnFn = spawn, timeoutMs = AGY_TIMEOUT_MS } = {}) {
+  return new Promise((resolve) => {
+    const env = { ...process.env, BROWSER: 'termdeck-no-browser' };
+    delete env.DISPLAY;
+    delete env.WAYLAND_DISPLAY;
+    let child;
+    try {
+      child = spawnFn(exe, ['usage', '--json'], {
+        stdio: ['ignore', 'pipe', 'ignore'],
+        env,
+        shell: /\.(cmd|bat)$/i.test(exe),
+        windowsHide: true,
+      });
+    } catch {
+      return resolve(null);
+    }
+    let out = '';
+    let done = false;
+    const finish = (v) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try { child.kill(); } catch {}
+      resolve(v);
+    };
+    const timer = setTimeout(() => finish(null), timeoutMs);
+    if (timer.unref) timer.unref();
+    if (child.stdout) child.stdout.on('data', (d) => { out += d; });
+    child.on('error', () => finish(null));
+    child.on('exit', (code) => {
+      if (code !== 0) return finish(null);
+      finish(parseAgyUsageOutput(out));
+    });
+  });
+}
+
+// The plan ("Google AI Pro") is not in the usage reply. session/new carries it
+// (_meta.antigravity.tier) and engine-runs.js keeps it in models.json beside the
+// chats; null until an Antigravity chat has opened on this machine.
+let agyDirSource = null;
+function setAgyDir(dir) {
+  agyDirSource = dir || null;
+}
+function agyPlan() {
+  const dir = typeof agyDirSource === 'function' ? agyDirSource() : agyDirSource;
+  if (!dir) return null;
+  try {
+    const cat = JSON.parse(fs.readFileSync(path.join(dir, 'models.json'), 'utf8'));
+    return cat && cat.tier && typeof cat.tier.name === 'string' && cat.tier.name ? cat.tier.name : null;
+  } catch {
+    return null;
+  }
+}
+
+async function getAntigravityLimits() {
+  if (agyCache && Date.now() - agyCache.at < CACHE_MS) return agyCache.data;
+  if (!agyCache && agyFailAt && Date.now() - agyFailAt < CACHE_MS) return null;
+  const exe = currentAgyExe();
+  if (!exe) return agyCache ? agyCache.data : null;
+  return once('antigravity', async () => {
+    const gen = agyGen;
+    const body = await readAntigravityUsage(exe);
+    const data = normalizeAntigravity(body);
+    if (!data) {
+      if (!agyCache && gen === agyGen) agyFailAt = Date.now();
+      return agyCache ? agyCache.data : null;
+    }
+    data.account = antigravityAccount();
+    data.plan = agyPlan();
+    if (gen === agyGen) {
+      agyFailAt = 0;
+      agyCache = { data, at: Date.now() };
+    }
+    return data;
+  });
+}
+
+function invalidateAntigravityCache() {
+  agyCache = null;
+  agyFailAt = 0;
+  agyGen += 1;
+}
+
+// `off`: engines switched off on this machine (features/01 phase 5), never asked.
+async function getLimits({ off = [] } = {}) {
+  const ask = (engine, fn) => (off.includes(engine) ? Promise.resolve(null) : fn());
+  const [claude, codex, grok, antigravity] = await Promise.all([
+    ask('claude', getClaudeLimits),
+    ask('codex', getCodexLimits),
+    ask('grok', getGrokLimits),
+    ask('antigravity', getAntigravityLimits),
+  ]);
+  return { claude, codex, grok, antigravity };
 }
 
 // Called after an account switch/login (see accounts.js's setInvalidateHooks,
@@ -970,7 +1184,7 @@ function invalidateClaudeCache() {
   accountCache.clear();
 }
 
-module.exports = { getLimits, getClaudeLimits, claudeUsageForToken, accountsUsage, codexAccountsUsage, normalizeClaude, planLabel, normalizeCodex, normalizeGrok, consumeResetCredit, invalidateClaudeCache, invalidateCodexCache, setCodexExe, setCodexNative, getCodexLimits };
+module.exports = { getLimits, getClaudeLimits, claudeUsageForToken, accountsUsage, codexAccountsUsage, normalizeClaude, planLabel, normalizeCodex, normalizeGrok, normalizeAntigravity, consumeResetCredit, invalidateClaudeCache, invalidateCodexCache, invalidateAntigravityCache, setCodexExe, setCodexNative, getCodexLimits, setAgyExe, setAgyDir, getAntigravityLimits };
 
 // ponytail self-check: node agent/limits.js — asserts the parser without network.
 if (require.main === module) {
@@ -1115,5 +1329,48 @@ if (require.main === module) {
   assert.strictEqual(grokMonthly.plan, 'grok');
   assert.deepStrictEqual(grokMonthly.limits.map((l) => [l.label, Math.round(l.percent)]), [['Monthly', 10]]);
   assert.strictEqual(normalizeGrok(null), null);
+
+  // Captured agy 1.5.26 `agy usage --json` shape: remaining_fraction (0-1),
+  // weekly listed before 5h, and Unix epoch 0 on an untouched window.
+  const agyNow = Date.parse('2026-12-08T15:00:00Z');
+  const agy = normalizeAntigravity({
+    status: 'SUCCESS',
+    command: {
+      name: 'usage',
+      data: {
+        groups: [
+          {
+            name: 'Gemini Models',
+            buckets: [
+              { id: 'gemini-weekly', name: 'Weekly Limit Remaining', window: 'weekly', remaining_fraction: 0.5021, reset_time: '2026-12-13T12:07:18Z' },
+              { id: 'gemini-5h', name: 'Five Hour Limit Remaining', window: '5h', remaining_fraction: 0.9684, reset_time: '2026-12-08T19:40:19Z' },
+            ],
+          },
+          {
+            name: 'Claude and GPT models',
+            buckets: [
+              { id: '3p-weekly', name: 'Weekly Limit Remaining', window: 'weekly', remaining_fraction: 0.5, reset_time: '2026-12-09T10:13:08Z' },
+              { id: '3p-5h', name: 'Five Hour Limit Remaining', window: '5h', remaining_fraction: 1, reset_time: '1970-01-01T00:00:00Z' },
+            ],
+          },
+        ],
+      },
+    },
+  }, agyNow);
+  assert.deepStrictEqual(
+    agy.limits.map((l) => [l.key, l.label, l.percent, !!l.resetsAt, l.windowMinutes]),
+    [
+      ['gemini-5h', '5-hour · Gemini', 3.16, true, 300],
+      ['gemini-weekly', 'Weekly · Gemini', 49.79, true, 10080],
+      ['3p-5h', '5-hour · Claude & GPT', 0, false, 300],
+      ['3p-weekly', 'Weekly · Claude & GPT', 50, true, 10080],
+    ],
+  );
+  const agyOne = normalizeAntigravity({
+    groups: [{ name: 'Gemini Models', buckets: [{ id: 'gemini-5h', window: '5h', remaining_fraction: 0.25, reset_time: '2026-12-08T19:40:19Z' }] }],
+  }, agyNow);
+  assert.deepStrictEqual(agyOne.limits.map((l) => [l.label, l.percent]), [['5-hour', 75]]);
+  assert.strictEqual(normalizeAntigravity({ status: 'ERROR', command: { data: { groups: [{ name: 'Gemini Models', buckets: [{ id: 'x', window: '5h', remaining_fraction: 0.5 }] }] } } }, agyNow), null);
+  assert.strictEqual(normalizeAntigravity(null), null);
   console.log('ok');
 }

@@ -54,7 +54,9 @@
 // gate. tests/agent-capability-dispatch.mjs pins that silence.
 const TYPE_FRAMES = {
   // master -> agent
-  toAgent: ['welcome'],
+  // `engines`: the switched-off engines, sent when the owner flips one
+  // (features/01 phase 5). Older agents drop it unread, like any type frame.
+  toAgent: ['welcome', 'engines'],
   // agent -> master
   toMaster: ['hello', 'heartbeat'],
 };
@@ -156,6 +158,8 @@ const TABLE = [
   // reply then carries `cutOffset`, `totals` and `lastTurnId`. An older agent
   // ignores the request fields and answers without the reply fields, which is
   // how the master tells the two apart: shape, never a version.
+  // `fillTo.anchor` (a message count) widens further, until the window starts
+  // where a turn does; the reply then says so in `anchored`.
   { name: 'readTail', reply: 'tailChunk', bytes: ['data', 'head'], timeoutMs: 10_000, codes: ['AGENT_OUTDATED'], note: "a transcript's tail cut at a line boundary; short, it is on the paint path" },
   // The byte where jsonl line `line` starts, so a browser whose cursor token was
   // lost can still resume from its line count with one offset read instead of
@@ -198,6 +202,14 @@ const TABLE = [
     timeoutMs: 120_000,
     codes: ['AGENT_OUTDATED', 'BAD_ENGINE', 'RECAP_FAILED'],
     note: "Claude's away recap: the CLI's /recap on a non-persisting fork, written back as an away_summary record",
+  },
+  // What fills an idle Claude chat's context window, asked of a CLI that resumes a
+  // fork, writes nothing and sends no message. No model call.
+  {
+    name: 'contextUsage',
+    timeoutMs: 22_000,
+    codes: ['BAD_ENGINE', 'CONTEXT_FAILED'],
+    note: "Claude's own context breakdown for a chat with no turn running: get_context_usage on a non-persisting fork",
   },
   { name: 'restore', timeoutMs: 60_000, codes: ['AGENT_OUTDATED'], note: '/rewind: the one write that lands outside the roots; 60 files means 120 disk ops' },
   // An attachment on its way to a CLI, written where the CLI can read it and
@@ -262,10 +274,10 @@ const TABLE = [
   {
     name: 'git',
     timeoutMs: 60_000,
-    ops: ['diff', 'branch', 'worktrees'],
-    opTimeoutMs: { diff: 30_000, branch: 20_000, worktrees: 20_000 },
-    codes: ['AGENT_OUTDATED'],
-    note: 'diff / branch / worktrees, run where the checkout actually lives',
+    ops: ['diff', 'branch', 'worktrees', 'worktreeAdd'],
+    opTimeoutMs: { diff: 30_000, branch: 20_000, worktrees: 20_000, worktreeAdd: 30_000 },
+    codes: ['AGENT_OUTDATED', 'NOT_GIT', 'NO_COMMITS', 'BAD_WORKTREE', 'WORKTREE_EXISTS', 'WORKTREE_FAILED', 'BAD_CWD'],
+    note: 'diff / branch / worktrees / worktreeAdd (a new worktree for an Antigravity chat), run where the checkout actually lives',
   },
 
   // -- the machine itself ---------------------------------------------------
@@ -327,6 +339,13 @@ const TABLE = [
     opTimeoutMs: { usage: 30_000, preflight: 45_000, switch: 45_000 },
     codes: ['AGENT_OUTDATED'],
     note: 'which ChatGPT login this box uses',
+  },
+  {
+    name: 'antigravityLogin',
+    timeoutMs: 15_000,
+    ops: ['login', 'loginStatus', 'loginCode', 'loginCancel'],
+    codes: ['AGENT_OUTDATED'],
+    note: "signing this box's agy in to Google: `agy acp --login`, its link and the pasted code",
   },
 
   // -- engine runs ----------------------------------------------------------

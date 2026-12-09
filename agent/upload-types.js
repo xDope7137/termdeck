@@ -84,6 +84,11 @@ const KINDS = Object.freeze({
 //            says so where it drops them), so no image and no PDF. Text files it
 //            can open like any other file on the box, which is why Grok has
 //            attachments at all now: before this it had none.
+//   antigravity  promptCapabilities.image is true at initialize. A malformed image
+//            block poisons the whole session (agy keeps it in the history), so
+//            the master checks each image's bytes before the prompt goes out
+//            (lib/image-check.js) and refuses one that would not decode. No PDF:
+//            like Grok, everything else is a path it opens itself.
 //
 // A kind missing from an engine's row is refused with a sentence naming the
 // engine, because "unsupported" on its own reads as a bug.
@@ -91,6 +96,7 @@ const ENGINE_KINDS = Object.freeze({
   claude: Object.freeze(['image', 'pdf', 'notebook', 'text']),
   codex: Object.freeze(['image', 'notebook', 'text']),
   grok: Object.freeze(['notebook', 'text']),
+  antigravity: Object.freeze(['image', 'notebook', 'text']),
 });
 
 // How the bytes reach the engine:
@@ -106,6 +112,7 @@ const DELIVERY = Object.freeze({
   claude: Object.freeze({ image: 'inline', pdf: 'path', notebook: 'path', text: 'path' }),
   codex: Object.freeze({ image: 'inline', notebook: 'path', text: 'path' }),
   grok: Object.freeze({ notebook: 'path', text: 'path' }),
+  antigravity: Object.freeze({ image: 'inline', notebook: 'path', text: 'path' }),
 });
 
 // ---------------------------------------------------------------------------

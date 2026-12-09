@@ -124,7 +124,7 @@ const SECRET_PREFIXES = ['id_rsa', 'id_ed25519', 'id_ecdsa'];
 // Relative to home, '/'-separated, matched as a path prefix.
 const HOME_CREDENTIAL_PATHS = [
   '.ssh', '.aws', '.gnupg', '.kube', '.azure', '.docker', '.netrc', '.git-credentials',
-  '.pypirc', '.npmrc', '.grok', '.config/gcloud', '.config/gh', '.local/share/keyrings',
+  '.pypirc', '.npmrc', '.grok', '.gemini', '.config/antigravity', '.config/gcloud', '.config/gh', '.local/share/keyrings',
   '.claude/.credentials.json', '.claude.json', '.codex/auth.json', '.codex/config.toml',
   '.claude/settings.json', '.claude/settings.local.json',
   // The agent's own state: agent.env is the machine token, and the account vaults

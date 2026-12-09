@@ -36,11 +36,15 @@
 const { decodeRollout, lastClaudeUserInputAt, lastCodexUserInputAt, lastGrokUserInputAt, lastRecordAt, firstGrokUserInput } = require('./transcript');
 const { cleanTitle, normalizeCwd } = require('./claude-data');
 const { scanTailWidening, REVISIT_SLACK } = require('./tail-read');
-const { codexOrigin, codexTurnState, claudeHead, codexHead, grokHead, claudeTailTitle, claudeCustomTitle, claudeTailCwd, claudeLastPrompt, claudeLastCommand, claudeLastCommandAt, tailModel, codexLastPrompt, codexTailWorktree, codexTailLeavesBase } = require('./session-head');
+const { codexOrigin, codexTurnState, claudeHead, codexHead, grokHead, claudeTailTitle, claudeCustomTitle, claudeTailCwd, claudeLastPrompt, claudeLastCommand, claudeLastCommandAt, tailModel, codexLastPrompt, codexFirstPrompt, codexTailWorktree, codexTailLeavesBase, codexHistoryBase } = require('./session-head');
 
 // The index's own probe budget — deliberately not lib/tail-read.js's preview
 // budget, which is sized to render messages rather than to answer two questions.
 const HEAD_BYTES = 128 * 1024;
+// How far past the head window the Codex first-prompt rung reads on. The first
+// human message started at 140 KB on codex 0.174 and that figure grows with
+// every release; this leaves it room to quadruple.
+const FIRST_PROMPT_BYTES = 512 * 1024;
 const TAIL_BYTES = 64 * 1024;
 const CODEX_LIFECYCLE_CHUNK_BYTES = 512 * 1024;
 // The most a carried-forward prompt time makes us read of what grew since it
@@ -83,7 +87,70 @@ async function scanCodexLifecycle(path, size, floor, read) {
   return null;
 }
 
+// The title a rewound Codex thread carries into its newest rollout.
+//
+// thread/revert (Rewind) starts a new file for the same thread and Codex writes
+// there from then on, so the row follows that file (machine-host.js). But the
+// new file opens with a session_meta and nothing else: it holds no prompt until
+// the next turn, and then only the prompt typed AFTER the Rewind. Reading the
+// title off it named the chat "(untitled) 01a25a91" and then "reply with only
+// the word two", in place of the first prompt it has had all along (QA
+// 2026-12-09). A chat's title is its first prompt and does not move, so that
+// prompt is looked for where it is: in the files the thread left behind.
+//
+// `text` is the head of the newest rollout, `bases` the thread's earlier ones,
+// oldest first (session-head.js earlierRollouts). Each file says how much of the
+// one before it is still the thread (codexHistoryBase), so the walk goes back to
+// the oldest and takes the first prompt that survived every Rewind. One that
+// was rewound away is not the chat's any more: null then, and the caller's own
+// first prompt (what remains) is the honest title. A file that names no base
+// (another Codex) is read as continuing the whole of the one before it.
+//
+// Bounded like the head rungs: one head window per file, and one read on past
+// it when the preamble outgrew the window. Never throws: a file that cannot be
+// read ends the walk with what the later files answered.
+async function codexCarriedTitle(text, bases, io) {
+  const list = Array.isArray(bases) ? bases.filter((p) => typeof p === 'string' && p) : [];
+  let i = list.length - 1;
+  if (i < 0) return null;
+  const limitOf = (headText) => {
+    const b = codexHistoryBase(headText);
+    return b && b.end != null ? b.end : Infinity;
+  };
+  // Walk back, remembering each file's first surviving prompt: the oldest one wins.
+  let title = null;
+  let limit = limitOf(text);
+  for (; i >= 0 && limit > 0; i--) {
+    const p = list[i];
+    let head = '';
+    let found = null;
+    try {
+      if (/\.zst$/i.test(p)) {
+        // No partial read of a .zst: decode it, then cut where the thread left it.
+        const whole = Buffer.from(decodeRollout(await io.readAll(p), p), 'utf8');
+        head = whole.subarray(0, Math.min(whole.length, limit)).toString('utf8');
+        found = codexHead(head).title;
+      } else {
+        const first = Math.min(limit, HEAD_BYTES);
+        head = (await io.readFile(p, 0, first)).toString('utf8');
+        found = codexHead(head).title;
+        if (!found && Buffer.byteLength(head) === first && limit > first) {
+          const nl = head.lastIndexOf('\n');
+          const from = nl < 0 ? first : Buffer.byteLength(head.slice(0, nl + 1));
+          const len = Math.min(limit, HEAD_BYTES + FIRST_PROMPT_BYTES) - from;
+          if (len > 0) found = codexFirstPrompt((await io.readFile(p, from, len)).toString('utf8'));
+        }
+      }
+    } catch { break; } // unreadable: what it continues cannot be known either
+    if (found) title = found;
+    limit = limitOf(head);
+  }
+  return title;
+}
+
 // `row`: { path, engine, zst, sizeBytes, prevAt, prevActivityAt, noPromptBelow, noTitleBelow }
+//   bases          : Codex only, the thread's earlier rollouts, oldest first (a
+//                    Rewind starts a new file). The title is read through them.
 //   prevAt         — the lastUserAt we already had for this path, at an older
 //                    mtime. Carried FORWARD so an append that pushes the last
 //                    prompt out of the tail window doesn't lose it.
@@ -116,7 +183,9 @@ async function readIndexHead(row, io) {
   };
 
   try {
-    if (row.engine === 'grok') {
+    // Antigravity's journal is Grok's layout and Grok's keys (lib/antigravity-journal.js),
+    // so it takes the same road.
+    if (row.engine === 'grok' || row.engine === 'antigravity') {
       // cwd/title live in the session dir's summary.json sibling, not
       // updates.jsonl itself (grok's growing transcript carries no head
       // metadata — see lib/grok-data.js's readSummary). Tolerant of a
@@ -139,12 +208,12 @@ async function readIndexHead(row, io) {
       try {
         const tailText = await readTailText(row.path, row.sizeBytes);
         lastUserAt = lastGrokUserInputAt(tailText);
-        lastActivityAt = lastRecordAt(tailText, 'grok');
-        model = tailModel(tailText, 'grok');
+        lastActivityAt = lastRecordAt(tailText, row.engine);
+        model = tailModel(tailText, row.engine);
       } catch {}
       model = model || prevModel;
       if (!model && row.sizeBytes > TAIL_BYTES) {
-        try { model = tailModel(await readText(row.path, 0, HEAD_BYTES), 'grok'); } catch {}
+        try { model = tailModel(await readText(row.path, 0, HEAD_BYTES), row.engine); } catch {}
       }
       return {
         cwd: h.cwd ? normalizeCwd(h.cwd) : null, // one folder, one project slug
@@ -164,6 +233,12 @@ async function readIndexHead(row, io) {
         ? decodeRollout(await io.readAll(row.path), row.path) // .zst has no partial read
         : await readText(row.path, 0, HEAD_BYTES);
     const h = row.engine === 'codex' ? codexHead(text) : claudeHead(text);
+    // A rewound thread: the first prompt that survived is in a file Codex has
+    // left, and it outranks anything this one holds (codexCarriedTitle).
+    if (row.engine === 'codex' && Array.isArray(row.bases) && row.bases.length) {
+      const carried = await codexCarriedTitle(text, row.bases, io);
+      if (carried) h.title = carried;
+    }
     let lastUserAt = null;
     let model = null;
     // The sort key's bottom rung, held aside while the prose scan widens — see
@@ -281,7 +356,21 @@ async function readIndexHead(row, io) {
         codexTurn = !scanned ? previous
           : previous && previous.at > scanned.at ? previous : scanned;
       }
-      // The head probe found no prompt, so look where Claude looks — see
+      // The head probe found no prompt because the preamble outgrew it. A chat's
+      // title is its FIRST prompt, so read on from where the head window stopped
+      // (from its last whole line, so a record the cut split is read whole)
+      // before any rung that answers with the last one: that one changes every
+      // turn, and the sidebar title flipped with it (QA 2026-12-09, see
+      // codexFirstPrompt). One bounded read; a zst rollout was decoded whole.
+      if (!h.title && !row.zst && row.sizeBytes > HEAD_BYTES) {
+        try {
+          const nl = text.lastIndexOf('\n');
+          const from = nl < 0 ? HEAD_BYTES : Buffer.byteLength(text.slice(0, nl + 1));
+          const len = Math.min(row.sizeBytes - from, HEAD_BYTES - from + FIRST_PROMPT_BYTES);
+          if (len > 0) h.title = codexFirstPrompt(await readText(row.path, from, len));
+        } catch {}
+      }
+      // Still none, so look where Claude looks — see
       // codexLastPrompt for why this rung had to exist. A rollout's preamble
       // grows every release, and past the head budget codexHead's answer is
       // null FOREVER: no tail title record, no session_index entry for a
@@ -585,4 +674,4 @@ async function codexThreadHead(thread, row, io) {
   };
 }
 
-module.exports = { readIndexHead, codexThreadHead, codexThreadWorktreeOf, scanCodexLifecycle, HEAD_BYTES, TAIL_BYTES, CODEX_LIFECYCLE_CHUNK_BYTES };
+module.exports = { readIndexHead, codexCarriedTitle, codexThreadHead, codexThreadWorktreeOf, scanCodexLifecycle, HEAD_BYTES, TAIL_BYTES, CODEX_LIFECYCLE_CHUNK_BYTES };

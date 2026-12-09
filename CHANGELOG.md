@@ -4,6 +4,24 @@ Termdeck ships continuously: 1,110 production deploys in the first 146 days. Thi
 curated version: the changes a user would notice, newest first. Agents self-update, so
 anything marked *(agent)* reaches connected machines on its own.
 
+## 0.1.1792 · 2026-12-09
+
+Agent release: **0.1.1005** (npm `termdeck-agent` 1.1.1005).
+
+- **Google Antigravity is the fourth engine** *(agent)*. Pick it per chat like the others. Termdeck
+  drives `agy acp` on your machine with approvals, plan mode, steering, model and thinking level,
+  worktrees and restore points, and your Antigravity chats from outside Termdeck show up in the
+  sidebar.
+- **A new look across the app**. A new composer, sidebar, Home, Usage and Settings, on one design.
+- **Features tab**. Turn the parts of Termdeck you use on and off, asked once per account.
+- **One notification lane**. Approvals, finished turns and machine alerts arrive as one stack of
+  cards in the bottom right, with settings for each kind.
+- **Passkeys**. Sign in with a passkey next to your password, and manage them in Settings.
+- **Faster chat opens** *(agent)*. A chat opens on a window that starts at a turn's prompt, and
+  the agent sends only that window over the link.
+- **Codex titles stay put** *(agent)*. A chat's title is its first prompt, and a Rewind no longer
+  renames it.
+
 ## termdeck-agent 1.1.984 on npm · 2026-12-09
 
 Agent release: **0.1.984** (unchanged, the one termdeck.io serves).

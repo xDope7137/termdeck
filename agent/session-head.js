@@ -227,6 +227,9 @@ const MODEL_RECORDS = {
     return update && update.sessionUpdate === 'user_message_chunk' && update._meta && update._meta.modelId;
   }],
 };
+// Antigravity's journal (lib/antigravity-journal.js) is written in Grok's envelope,
+// with the model on the user chunk the same way.
+MODEL_RECORDS.antigravity = MODEL_RECORDS.grok;
 function tailModel(text, engine) {
   const [marker, modelOf] = MODEL_RECORDS[engine] || MODEL_RECORDS.claude;
   const lines = String(text).split(/\r?\n/);
@@ -518,6 +521,94 @@ function codexLastPrompt(text) {
   return null;
 }
 
+// The FIRST human prompt in a stretch of rollout, top-down: the rung between the
+// head probe and codexLastPrompt (lib/index-head.js reads on from where the head
+// window stopped). A chat's title is its first prompt and must not move, and the
+// last prompt moves every turn: with codex 0.174 the first human message of a
+// browser-started chat sat at byte 139,914, past the 128 KB head, so the sidebar
+// title followed whatever was typed last (QA 2026-12-09). Same two tests as the
+// head rung; a window cut mid-record is salvaged the way codexHead does it.
+function codexFirstPrompt(text) {
+  const src = String(text);
+  const lines = src.split('\n');
+  const cutAt = src.endsWith('\n') ? -1 : lines.length - 1;
+  for (let li = 0; li < lines.length; li++) {
+    const line = lines[li];
+    if (!line.trim()) continue;
+    let rec;
+    try {
+      rec = JSON.parse(line);
+    } catch {
+      if (li === cutAt) {
+        const t = salvagePartialCodexUserText(line);
+        if (t && isUsableTitle(t) && !isSyntheticUserText(t)) return t.trim();
+      }
+      continue;
+    }
+    const p = rec && rec.payload;
+    if (rec.type !== 'response_item' || !p || p.type !== 'message' || p.role !== 'user') continue;
+    const t = (Array.isArray(p.content) ? p.content : []).map((c) => (c && typeof c.text === 'string' ? c.text : '')).join('\n');
+    if (isUsableTitle(t) && !isSyntheticUserText(t)) return t.trim();
+  }
+  return null;
+}
+
+// A Codex rollout's file name -> its thread id (group 1) and whether it is the
+// archived twin (group 2). A thread can have more than one: thread/revert (Rewind)
+// starts a new file, `rollout-<time>-<threadId>_<segmentId>.jsonl`, and Codex's
+// record of the thread points at that one from then on (seen on codex 0.174). The
+// suffix is part of the same thread, so the id is still the one before it. A name
+// that did not match left the chat's row on the file Codex had stopped writing:
+// its time, its sort place and its activity all froze at the Rewind (QA 2026-12-09).
+// Here rather than in lib/cloud/remote-sessions.js (which re-exports it) because
+// the agent's own index groups a thread's files too, and an installed agent can
+// only require what ships beside it.
+const ROLLOUT_RE = /^rollout-.+-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?\.jsonl(\.zst)?$/i;
+
+// Which of two rollout files of ONE thread is the row's: a warm .jsonl over a
+// .zst twin, then the later file. The name starts with the time the file was
+// begun, so the later name is the later segment.
+const rolloutName = (p) => String(p).replace(/^.*[\\/]/, '').replace(/\.zst$/i, '');
+function laterRollout(a, b) {
+  if (!!a.zst !== !!b.zst) return a.zst ? b : a;
+  return rolloutName(b.path) > rolloutName(a.path) ? b : a;
+}
+
+// The rollouts of ONE thread that were begun before `p`, oldest first: the files
+// a Rewind left behind. `paths` is every file of that thread (it may hold `p`
+// itself and .zst twins; a warm file stands for its twin). The row follows the
+// newest file, but the chat's first prompt is in the oldest, so the title is
+// read through these (lib/index-head.js codexCarriedTitle).
+function earlierRollouts(p, paths) {
+  const own = rolloutName(p);
+  const byName = new Map();
+  for (const q of paths || []) {
+    if (typeof q !== 'string') continue;
+    const name = rolloutName(q);
+    if (!(name < own)) continue;
+    const held = byName.get(name);
+    if (!held || /\.zst$/i.test(held)) byName.set(name, q);
+  }
+  return [...byName.keys()].sort().map((name) => byName.get(name));
+}
+
+// Where a rollout that continues an earlier one says the earlier one stops: the
+// `history_base` of its session_meta, `{ thread_id, end_ordinal_exclusive,
+// end_byte_offset }` (codex 0.174, written by thread/revert). The thread is the
+// earlier file up to that byte, then this file. Undefined when the head names
+// none (a thread's first rollout, or a Codex that does not write it).
+function codexHistoryBase(text) {
+  for (const line of String(text).split('\n')) {
+    if (!line.trim()) continue;
+    let rec; try { rec = JSON.parse(line); } catch { continue; }
+    if (!rec || rec.type !== 'session_meta') continue;
+    const b = rec.payload && rec.payload.history_base;
+    if (!b || typeof b !== 'object') return undefined;
+    return { end: Number.isFinite(b.end_byte_offset) && b.end_byte_offset >= 0 ? b.end_byte_offset : null };
+  }
+  return undefined;
+}
+
 // Has a Codex chat moved itself into a git worktree? Returns the worktree path, or null.
 //
 // Codex has no EnterWorktree and no --worktree: a thread's cwd is fixed at thread/start, and
@@ -715,6 +806,7 @@ module.exports = {
   codexOrigin, codexTurnState,
   claudeHead, codexHead, grokHead,
   claudeTailTitle, claudeCustomTitle, claudeTailCwd, claudeLastPrompt, claudeLastCommand, claudeLastCommandAt, tailModel,
-  codexLastPrompt, codexTailWorktree, codexTailLeavesBase,
+  codexLastPrompt, codexFirstPrompt, codexTailWorktree, codexTailLeavesBase,
+  ROLLOUT_RE, laterRollout, earlierRollouts, codexHistoryBase,
   isUsableTitle, readUserText, salvagePartialUserText, salvagePartialCodexUserText,
 };

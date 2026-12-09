@@ -125,6 +125,30 @@
 //      future unfiltered call needs the real data). Redoing the bail is cheap
 //      (it stops at the first session_meta line).
 //
+//   6. Grok Build (engine 'grok') writes one `turn_completed` line per prompt
+//      into <grokRoot>/<encodeURIComponent(cwd)>/<sessionId>/updates.jsonl.
+//      Three things differ from the other two engines:
+//        - `usage.inputTokens` INCLUDES the cached part (like Codex, unlike
+//          Claude), and it is a per-prompt TOTAL, not a running one (unlike
+//          Codex): no delta reconstruction, but the cached read and the cache
+//          write must be subtracted to get `fresh`. See scanGrokText.
+//        - One prompt can use several models. `usage.modelUsage` splits the
+//          same totals per model, so a record with it is booked per model and
+//          its top-level totals are NOT added on top (that would double it).
+//        - The project is the DIRECTORY, like Claude: the walk skips a
+//          disallowed <encoded cwd> directory without reading below it, and
+//          the slug is slugForCwd(decoded directory name), the same function
+//          the Codex path and the sidebar use.
+//      No real Grok usage existed on the dev box when this was written (two
+//      sessions, summary.json only), so the record shape is taken from
+//      tests/fixtures/grok/session-b/updates.jsonl (real `grok` 0.2.101) and
+//      the checks (t) to (w) run on synthetic files.
+//
+// Hour resolution (`resolution: 'hour'`, see getUsage): the same turns, after
+// the same global dedupe, kept by instant instead of by local day and bucketed
+// into hours that roll from `sinceTime`. Day mode is the default and its output
+// does not change by a byte when the hour arguments are absent.
+//
 // ponytail: cache is in-memory only, no disk persistence, no mtime prefilter
 // on the directory walk (that shortcut was cut in plan review — it traded a
 // silent-undercount risk on NFS/FUSE stale stats for time the per-file
@@ -145,6 +169,11 @@ const { slugForCwd } = require('./claude-data');
 // empty usage report.
 const DEFAULT_CLAUDE_ROOT = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'projects');
 const DEFAULT_CODEX_ROOT = path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'sessions');
+// Same root agent/capabilities.js confines Grok reads to (GROK_HOME/sessions).
+const DEFAULT_GROK_ROOT = path.join(process.env.GROK_HOME || path.join(os.homedir(), '.grok'), 'sessions');
+// Antigravity's journal root: the agent's own state dir (agent/capabilities.js
+// AGY_DIR), never Google's. The agent passes it explicitly; this is the fallback.
+const DEFAULT_AGY_ROOT = path.join(process.env.TERMDECK_ANTIGRAVITY_HOME || path.join(process.env.TERMDECK_HOME || path.join(os.homedir(), '.termdeck'), 'antigravity'), 'sessions');
 
 const TRASH_DIR = '.termdeck-trash';
 
@@ -188,6 +217,16 @@ function assertValidTzOffset(tz) {
     throw new Error(`usage: tzOffset must be a finite number of minutes, got ${JSON.stringify(tz)}`);
   }
 }
+
+// An hour-mode bound -> epoch ms. Same reason as the two checks above: an
+// instant that does not parse must be refused here, in a sentence, before
+// `new Date(NaN).toISOString()` can throw inside the agent.
+function instantMs(s, label) {
+  const ms = typeof s === 'string' && s ? Date.parse(s) : NaN;
+  if (!Number.isFinite(ms)) throw new Error(`usage: ${label} must be an ISO instant, got ${JSON.stringify(s)}`);
+  return ms;
+}
+const HOUR_MS = 3600000;
 
 /* ================= per-field Codex delta reconstruction (fact 3) ================= */
 
@@ -537,6 +576,290 @@ function scanCodexText(text, sessionId, allowedSlugsLower, resume = null) {
   return { turns, skipped, slug, state: { cwd, slug, model, turnId, resetIdx, prevInput, prevCached, prevOutput, turnIdx } };
 }
 
+/* ================= Grok walk ================= */
+
+// <grokRoot>/<encodeURIComponent(cwd)>/<sessionId>/updates.jsonl, and nothing
+// else: the file name is constant and the depth is fixed (same layout
+// agent/capabilities.js's indexCandidate names). So this is two plain readdirs
+// and a join, never a recursive one.
+//
+// The slug is slugForCwd(decoded directory name). A directory whose slug is
+// not in `allowedSlugs` is skipped before anything below it is read, the same
+// "never even readdir-ed" skip listClaudeFiles does (landmine 5, check (w)).
+// A directory name that does not decode cannot be attributed to a project, so
+// it is skipped and counted in `unreadable` instead of being guessed at.
+// -> { files: [{filePath, sessionId, cwd, slug}], unreadable }
+function grokDirCwd(name) {
+  try { return decodeURIComponent(name); } catch { return null; }
+}
+async function listGrokFiles(root, allowedSlugs) {
+  let topEntries;
+  try {
+    topEntries = await fsp.readdir(root, { withFileTypes: true });
+  } catch (err) {
+    if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) return { files: [], unreadable: 0 }; // no Grok on this machine
+    throw err;
+  }
+  const files = [];
+  let unreadable = 0;
+  for (const top of topEntries) {
+    if (!top.isDirectory()) continue; // session_search.sqlite and friends
+    if (top.name === TRASH_DIR) continue;
+    const cwd = grokDirCwd(top.name);
+    if (cwd === null) { unreadable++; continue; }
+    const slug = slugForCwd(cwd);
+    if (allowedSlugs && !allowedSlugs.has(slug.toLowerCase())) continue; // THE skip: nothing below this directory is read
+    const dirPath = path.join(root, top.name);
+    let sessions;
+    try {
+      sessions = await fsp.readdir(dirPath, { withFileTypes: true });
+    } catch (err) {
+      if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) continue; // raced a delete
+      throw err;
+    }
+    for (const e of sessions) {
+      if (!e.isDirectory()) continue;
+      // Not stat'd here: a session with no updates.jsonl yet (summary.json
+      // only) comes back from scanOneFile as `vanished` and counts as nothing.
+      files.push({ filePath: path.join(dirPath, e.name, 'updates.jsonl'), sessionId: e.name, cwd, slug });
+    }
+  }
+  return { files, unreadable };
+}
+
+// The line this reads, mirrored from lib/transcript.js's "Grok Build
+// updates.jsonl" section and lib/grok-events.js's turn_completed case (the
+// sources of truth; neither can be required here, see the header). One real
+// record, from `grok` 0.2.101:
+//
+//   {"timestamp":1784188315,"method":"_x.ai/session/update","params":{
+//     "sessionId":"38a8a165-...",
+//     "update":{"sessionUpdate":"turn_completed","prompt_id":"eb60e13f-...",
+//       "stop_reason":"end_turn",
+//       "usage":{"inputTokens":45178,"outputTokens":222,"totalTokens":45400,
+//         "cachedReadTokens":29952,"reasoningTokens":82,"modelCalls":3,
+//         "modelUsage":{"grok-4.5":{"inputTokens":45178,"outputTokens":222,
+//           "cachedReadTokens":29952,"reasoningTokens":82,"modelCalls":3}},
+//         "numTurns":3}},
+//     "_meta":{"eventId":"...","agentTimestampMs":1784188315134}}}
+//
+//   - time: params._meta.agentTimestampMs (ms), else the top-level `timestamp`
+//     (seconds; read as ms when it is already that large).
+//   - inputTokens is the SUM of every model call in the prompt and INCLUDES
+//     cachedReadTokens and cacheCreationTokens (lib/transcript.js's grokUsage
+//     says the same), so fresh = input - cached read - cache write, floored at 0.
+//   - reasoningTokens are already inside outputTokens. Never added.
+//   - modelUsage, when it has entries, is the per-model split of the same
+//     totals: one turn per model, and the top level is not booked as well.
+//
+// The id is what dedupeGlobal keys on: session, prompt, instant and model. A
+// re-read of the file or a line written twice lands on the same id and counts
+// once. A resumed Grok process restarts its prompt ids, which is why the
+// instant is part of it. A record with NO prompt_id cannot be told apart from
+// a same-second neighbour, so it gets an id of its own (its place among the
+// file's id-less records, carried in `resume`) and is never merged with
+// anything.
+//
+// `fileKey` is "<encoded cwd>/<session dir>": unique per file under one root.
+// `resume` is the `state` a call over the lines above `text` returned, as in
+// scanCodexText.
+function grokCount(v) {
+  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0;
+}
+function grokTokens(u) {
+  if (!u || typeof u !== 'object') return null;
+  const cacheRead = grokCount(u.cachedReadTokens);
+  const cacheCreate = grokCount(u.cacheCreationTokens);
+  const t = {
+    fresh: Math.max(0, grokCount(u.inputTokens) - cacheRead - cacheCreate),
+    cacheRead,
+    cacheCreate,
+    cc1h: 0, // Grok reports no cache TTL split
+    cc5m: 0,
+    output: grokCount(u.outputTokens),
+  };
+  return t.fresh || t.cacheRead || t.cacheCreate || t.output ? t : null; // all zero: no signal
+}
+function scanGrokText(text, sessionId, fileKey, resume = null) {
+  const lines = text.split('\n');
+  if (lines.length && lines[lines.length - 1] === '') lines.pop();
+  const turns = [];
+  let skipped = 0;
+  let { anon } = resume || { anon: 0 };
+
+  for (const line of lines) {
+    if (line.indexOf('"turn_completed"') === -1) continue; // most of the file is message chunks
+    let rec;
+    try {
+      rec = JSON.parse(line);
+    } catch {
+      continue; // torn final line or mid-file garbage
+    }
+    const params = rec && typeof rec === 'object' ? rec.params : null;
+    const update = params && typeof params === 'object' ? params.update : null;
+    if (!update || typeof update !== 'object' || update.sessionUpdate !== 'turn_completed') continue;
+    const usage = update.usage;
+    if (!usage || typeof usage !== 'object') continue;
+
+    // Per model when the record splits itself, else the whole under 'grok'.
+    const parts = [];
+    const split = usage.modelUsage && typeof usage.modelUsage === 'object' ? usage.modelUsage : null;
+    if (split) {
+      for (const [model, raw] of Object.entries(split)) {
+        const t = model ? grokTokens(raw) : null;
+        if (t) parts.push({ model, t });
+      }
+    }
+    if (!parts.length) {
+      // No split, or a split that books nothing while the totals do: the
+      // totals stand under the engine's own name, so the tokens are not lost.
+      const t = grokTokens(usage);
+      if (t) parts.push({ model: 'grok', t });
+    }
+    if (!parts.length) continue; // an all-zero record
+
+    const meta = params._meta && typeof params._meta === 'object' ? params._meta : null;
+    let ts = meta && typeof meta.agentTimestampMs === 'number' && Number.isFinite(meta.agentTimestampMs) && meta.agentTimestampMs > 0 ? meta.agentTimestampMs : NaN;
+    if (!Number.isFinite(ts) && typeof rec.timestamp === 'number' && Number.isFinite(rec.timestamp) && rec.timestamp > 0) {
+      ts = rec.timestamp > 1e12 ? rec.timestamp : rec.timestamp * 1000;
+    }
+    // Same rule as the other two engines: usage that cannot be dated is
+    // dropped and counted in meta.skipped, never booked under "now".
+    if (!Number.isFinite(ts)) { skipped += parts.length; continue; }
+
+    const promptId = typeof update.prompt_id === 'string' && update.prompt_id ? update.prompt_id : null;
+    const wireSession = typeof params.sessionId === 'string' && params.sessionId ? params.sessionId : sessionId;
+    const n = promptId ? 0 : anon++;
+    for (const { model, t } of parts) {
+      turns.push({
+        id: promptId ? `grok:${wireSession}:${promptId}:${ts}:${model}` : `grok:${fileKey}:#${n}:${model}`,
+        ts,
+        engine: 'grok',
+        model,
+        sessionId, // the session DIRECTORY name: what the sidebar calls this chat
+        ...t,
+      });
+    }
+  }
+  return { turns, skipped, state: { anon } };
+}
+const GROK_USAGE_MARKERS = [Buffer.from('"turn_completed"')];
+
+/* ================= Antigravity walk ================= */
+
+// Termdeck writes Antigravity's journal itself (lib/antigravity-journal.js):
+// <agyRoot>/acp/<sessionId>/updates.jsonl beside a summary.json whose info.cwd
+// names the project. Unlike Grok the directory is not the cwd, so summary.json
+// is read to get the slug, and a disallowed project's updates.jsonl is never
+// opened. A session with no readable cwd cannot be attributed: it is counted in
+// `unreadable` under a filter, and booked with no project without one.
+// -> { files: [{filePath, sessionId, cwd, slug, model}], unreadable }
+const AGY_GROUP = 'acp';
+async function listAgyFiles(root, allowedSlugs) {
+  const dir = path.join(root, AGY_GROUP);
+  let entries;
+  try {
+    entries = await fsp.readdir(dir, { withFileTypes: true });
+  } catch (err) {
+    if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) return { files: [], unreadable: 0 }; // no Antigravity on this machine
+    throw err;
+  }
+  const files = [];
+  let unreadable = 0;
+  for (const e of entries) {
+    if (!e.isDirectory() || e.name === TRASH_DIR) continue;
+    let summary = null;
+    try { summary = JSON.parse(await fsp.readFile(path.join(dir, e.name, 'summary.json'), 'utf8')); } catch {}
+    const cwd = summary && summary.info && typeof summary.info.cwd === 'string' && summary.info.cwd ? summary.info.cwd : null;
+    const slug = cwd ? slugForCwd(cwd) : null;
+    if (allowedSlugs) {
+      if (!slug) { unreadable++; continue; }
+      if (!allowedSlugs.has(slug.toLowerCase())) continue; // THE skip: its updates.jsonl is never read
+    }
+    const model = summary && typeof summary.current_model_id === 'string' && summary.current_model_id ? summary.current_model_id : null;
+    files.push({ filePath: path.join(dir, e.name, 'updates.jsonl'), sessionId: e.name, cwd, slug, model });
+  }
+  return { files, unreadable };
+}
+
+// The lines this reads, mirrored from lib/transcript.js agyTurnUsage and
+// lib/antigravity-journal.js turnCompleted (the sources of truth; neither can be
+// required here, see the header):
+//
+//   {"timestamp":1796200748,"method":"session/update","params":{"sessionId":"...",
+//     "update":{"sessionUpdate":"turn_completed","prompt_id":"...","stop_reason":"end_turn",
+//       "usage":{"inputTokens":4441,"outputTokens":164,"cachedReadTokens":14881,
+//         "cachedWriteTokens":0,"thoughtTokens":0,"totalTokens":19486}},
+//     "_meta":{"agentTimestampMs":1796200748411}}}
+//
+//   - The usage comes in two shapes. agy's own leaves the cache out of
+//     inputTokens (4441 + 14881 + 164 = 19486); the agent's summed copy already
+//     holds it (18688 read, 14335 cached, + 125 out = 18813). totalTokens tells
+//     them apart; a line without it is read as agy writes it.
+//   - thoughtTokens are inside outputTokens. Never added.
+//   - The model is the prompt's: the user chunk before it carries
+//     update._meta.modelId. Failing that, summary.json's current_model_id, then
+//     the engine's own name.
+function agyTokens(u) {
+  if (!u || typeof u !== 'object') return null;
+  const raw = grokCount(u.inputTokens);
+  const cacheRead = grokCount(u.cachedReadTokens);
+  const cacheCreate = grokCount(u.cachedWriteTokens);
+  const output = grokCount(u.outputTokens);
+  const total = grokCount(u.totalTokens);
+  const holdsCache = total > 0 && (cacheRead || cacheCreate) && raw + output === total;
+  const t = {
+    fresh: holdsCache ? Math.max(0, raw - cacheRead - cacheCreate) : raw,
+    cacheRead,
+    cacheCreate,
+    cc1h: 0,
+    cc5m: 0,
+    output,
+  };
+  return t.fresh || t.cacheRead || t.cacheCreate || t.output ? t : null;
+}
+function scanAgyText(text, sessionId, fallbackModel, resume = null) {
+  const lines = text.split('\n');
+  if (lines.length && lines[lines.length - 1] === '') lines.pop();
+  const turns = [];
+  let skipped = 0;
+  let { anon, model } = resume || { anon: 0, model: null };
+  for (const line of lines) {
+    let rec;
+    try { rec = JSON.parse(line); } catch { continue; }
+    const params = rec && typeof rec === 'object' ? rec.params : null;
+    const update = params && typeof params === 'object' ? params.update : null;
+    if (!update || typeof update !== 'object') continue;
+    if (update.sessionUpdate === 'user_message_chunk') {
+      const m = update._meta && typeof update._meta.modelId === 'string' ? update._meta.modelId : null;
+      if (m) model = m;
+      continue;
+    }
+    if (update.sessionUpdate !== 'turn_completed') continue;
+    const t = agyTokens(update.usage);
+    if (!t) continue;
+    const meta = params._meta && typeof params._meta === 'object' ? params._meta : null;
+    let ts = meta && typeof meta.agentTimestampMs === 'number' && Number.isFinite(meta.agentTimestampMs) && meta.agentTimestampMs > 0 ? meta.agentTimestampMs : NaN;
+    if (!Number.isFinite(ts) && typeof rec.timestamp === 'number' && Number.isFinite(rec.timestamp) && rec.timestamp > 0) {
+      ts = rec.timestamp > 1e12 ? rec.timestamp : rec.timestamp * 1000;
+    }
+    if (!Number.isFinite(ts)) { skipped++; continue; }
+    const promptId = typeof update.prompt_id === 'string' && update.prompt_id ? update.prompt_id : null;
+    const n = promptId ? 0 : anon++;
+    const turnModel = model || fallbackModel || 'antigravity';
+    turns.push({
+      id: promptId ? `antigravity:${sessionId}:${promptId}:${ts}` : `antigravity:${sessionId}:#${n}`,
+      ts,
+      engine: 'antigravity',
+      model: turnModel,
+      sessionId,
+      ...t,
+    });
+  }
+  return { turns, skipped, state: { anon, model } };
+}
+const AGY_USAGE_MARKERS = [Buffer.from('"turn_completed"'), Buffer.from('"modelId"')];
+
 /* ================= scan + cache orchestration ================= */
 
 // ponytail: this reads each file's FULL contents (fsp.readFile) then does a
@@ -555,7 +878,10 @@ function scanCodexText(text, sessionId, allowedSlugsLower, resume = null) {
 // it, so it's stamped on after the parse rather than threaded through
 // scanClaudeText). allowedSlugs: only consulted for kind==='codex', where the
 // slug isn't knowable until mid-parse — see scanCodexText and landmine 5.
-async function scanOneFile(filePath, kind, sessionIdHint, slugHint, allowedSlugs) {
+// kind==='grok' is stamped like Claude: one file is one session in one
+// directory, so slugHint and cwdHint (the decoded directory name) go on every
+// turn after the parse.
+async function scanOneFile(filePath, kind, sessionIdHint, slugHint, allowedSlugs, cwdHint = null, modelHint = null) {
   let st;
   try {
     // STAT BEFORE READ. Read-then-stat lets an append landing between
@@ -608,6 +934,39 @@ async function scanOneFile(filePath, kind, sessionIdHint, slugHint, allowedSlugs
         turns = t.turns.length ? committed.concat(stamp(t.turns)) : committed;
         skipped = committedSkipped + t.skipped;
         resumable = { offset: r.offset, committed, committedSkipped };
+      } else if (kind === 'grok') {
+        const stamp = (list) => list.map((t) => ({ ...t, project: cwdHint, slug: slugHint }));
+        const fileKey = `${path.basename(path.dirname(path.dirname(filePath)))}/${sessionIdHint}`;
+        let state = base ? base.state : null;
+        let committed = base ? base.committed : [];
+        let committedSkipped = base ? base.committedSkipped : 0;
+        const r = await forEachLineChunk(filePath, from, st.size, (text) => {
+          const c = scanGrokText(text, sessionIdHint, fileKey, state);
+          if (c.turns.length) committed = committed.concat(stamp(c.turns));
+          committedSkipped += c.skipped;
+          state = c.state;
+        }, GROK_USAGE_MARKERS);
+        // The unterminated rest is read for this answer only, from a state it
+        // cannot change (scanGrokText returns a new one), and again next time.
+        const t = r.tail.trim() ? scanGrokText(r.tail, sessionIdHint, fileKey, state) : { turns: [], skipped: 0 };
+        turns = t.turns.length ? committed.concat(stamp(t.turns)) : committed;
+        skipped = committedSkipped + t.skipped;
+        resumable = { offset: r.offset, committed, committedSkipped, state };
+      } else if (kind === 'antigravity') {
+        const stamp = (list) => list.map((t) => ({ ...t, project: cwdHint, slug: slugHint }));
+        let state = base ? base.state : null;
+        let committed = base ? base.committed : [];
+        let committedSkipped = base ? base.committedSkipped : 0;
+        const r = await forEachLineChunk(filePath, from, st.size, (text) => {
+          const c = scanAgyText(text, sessionIdHint, modelHint, state);
+          if (c.turns.length) committed = committed.concat(stamp(c.turns));
+          committedSkipped += c.skipped;
+          state = c.state;
+        }, AGY_USAGE_MARKERS);
+        const t = r.tail.trim() ? scanAgyText(r.tail, sessionIdHint, modelHint, state) : { turns: [], skipped: 0 };
+        turns = t.turns.length ? committed.concat(stamp(t.turns)) : committed;
+        skipped = committedSkipped + t.skipped;
+        resumable = { offset: r.offset, committed, committedSkipped, state };
       } else {
         let state = base ? base.state : null;
         let committed = base ? base.committed : [];
@@ -774,23 +1133,30 @@ async function probeAt(filePath, offset) {
 // got deleted, not the whole project), so a deleted session's stale entry
 // survived in fileCache forever with no error. See self-check (q), which
 // fails against that version.
-function pruneCache(root, seen, allowedSlugsLower) {
+//
+// slugOfDir: how the first directory under `root` names its project. Claude's
+// directory IS the slug; Grok's is the encoded cwd, so its caller passes the
+// same decode-then-slugForCwd the walk used. A name with no slug (it does not
+// decode) was never walked, so it is kept like any other skipped directory.
+function pruneCache(root, seen, allowedSlugsLower, slugOfDir = (name) => name) {
   for (const key of fileCache.keys()) {
     if (!isUnder(key, root) || seen.has(key)) continue;
     if (allowedSlugsLower) {
       const rel = path.relative(root, key);
-      const slug = rel.split(path.sep)[0];
-      if (!allowedSlugsLower.has(slug.toLowerCase())) continue; // deliberately skipped this round — not proof of deletion
+      const slug = slugOfDir(rel.split(path.sep)[0]);
+      if (slug == null || !allowedSlugsLower.has(String(slug).toLowerCase())) continue; // deliberately skipped this round, which is not proof of deletion
     }
     fileCache.delete(key);
   }
 }
 
-async function doScanAll(claudeRoot, codexRoot, allowedSlugs) {
+async function doScanAll(claudeRoot, codexRoot, grokRoot, allowedSlugs, agyRoot = null) {
   const claudeFiles = await listClaudeFiles(claudeRoot, allowedSlugs);
   const codexFiles = await listCodexFiles(codexRoot);
+  const grok = await listGrokFiles(grokRoot, allowedSlugs);
+  const agy = agyRoot ? await listAgyFiles(agyRoot, allowedSlugs) : { files: [], unreadable: 0 };
   const seen = new Set();
-  let scannedFiles = 0, cachedFiles = 0, skippedTurns = 0, unreadableFiles = 0;
+  let scannedFiles = 0, cachedFiles = 0, skippedTurns = 0, unreadableFiles = grok.unreadable + agy.unreadable;
 
   for (const { filePath, slug } of claudeFiles) {
     const r = await scanOneFile(filePath, 'claude', null, slug, allowedSlugs);
@@ -814,8 +1180,41 @@ async function doScanAll(claudeRoot, codexRoot, allowedSlugs) {
     unreadableFiles += r.unreadable;
   }
 
+  for (const f of grok.files) {
+    const r = await scanOneFile(f.filePath, 'grok', f.sessionId, f.slug, allowedSlugs, f.cwd);
+    if (!r.vanished) {
+      seen.add(f.filePath);
+      if (r.cached) cachedFiles++; else scannedFiles++;
+    }
+    skippedTurns += r.skipped;
+    unreadableFiles += r.unreadable;
+  }
+
+  for (const f of agy.files) {
+    const r = await scanOneFile(f.filePath, 'antigravity', f.sessionId, f.slug, allowedSlugs, f.cwd, f.model);
+    if (!r.vanished) {
+      seen.add(f.filePath);
+      if (r.cached) cachedFiles++; else scannedFiles++;
+    }
+    skippedTurns += r.skipped;
+    unreadableFiles += r.unreadable;
+  }
+
   pruneCache(claudeRoot, seen, allowedSlugs);
   pruneCache(codexRoot, seen, null); // codex has no directory-per-project layout to spare from pruning — see landmine 5
+  // Grok has one directory per project like Claude, so a skipped one is spared the same way.
+  pruneCache(grokRoot, seen, allowedSlugs, (name) => { const cwd = grokDirCwd(name); return cwd === null ? null : slugForCwd(cwd); });
+  // Antigravity's directory names no project, so an unseen file is judged by the
+  // project its cached turns were booked to: one the walk looked in (or no
+  // filter at all) is gone; one it skipped is kept, as for Claude and Grok.
+  if (agyRoot) {
+    for (const [key, entry] of fileCache) {
+      if (!isUnder(key, agyRoot) || seen.has(key)) continue;
+      const slug = entry.turns && entry.turns[0] ? entry.turns[0].slug : null;
+      if (allowedSlugs && slug && !allowedSlugs.has(String(slug).toLowerCase())) continue;
+      fileCache.delete(key);
+    }
+  }
   return { scannedFiles, cachedFiles, skippedTurns, unreadableFiles };
 }
 
@@ -825,11 +1224,11 @@ async function doScanAll(claudeRoot, codexRoot, allowedSlugs) {
 // so two concurrent calls with the SAME roots but DIFFERENT filters must NOT
 // coalesce onto one promise — one of the two callers would silently get the
 // other's (wrongly filtered, or wrongly unfiltered) result.
-function scanAll(claudeRoot, codexRoot, allowedSlugs) {
-  const key = JSON.stringify([claudeRoot, codexRoot, allowedSlugs ? [...allowedSlugs].sort() : null]);
+function scanAll(claudeRoot, codexRoot, grokRoot, allowedSlugs, agyRoot = null) {
+  const key = JSON.stringify([claudeRoot, codexRoot, grokRoot, agyRoot, allowedSlugs ? [...allowedSlugs].sort() : null]);
   const running = inflight.get(key);
   if (running) return running;
-  const p = doScanAll(claudeRoot, codexRoot, allowedSlugs).finally(() => inflight.delete(key));
+  const p = doScanAll(claudeRoot, codexRoot, grokRoot, allowedSlugs, agyRoot).finally(() => inflight.delete(key));
   inflight.set(key, p);
   return p;
 }
@@ -845,10 +1244,10 @@ function scanAll(claudeRoot, codexRoot, allowedSlugs) {
 // project, and the whole point of `projects` is "only what's ADDED" — but
 // never excluded when there's no filter, so it still can't get silently
 // lost from the unfiltered totals.
-function collectTurns(claudeRoot, codexRoot, allowedSlugs) {
+function collectTurns(claudeRoot, codexRoot, grokRoot, allowedSlugs, agyRoot = null) {
   const out = [];
   for (const [filePath, entry] of fileCache) {
-    if (!(isUnder(filePath, claudeRoot) || isUnder(filePath, codexRoot))) continue;
+    if (!(isUnder(filePath, claudeRoot) || isUnder(filePath, codexRoot) || isUnder(filePath, grokRoot) || (agyRoot && isUnder(filePath, agyRoot)))) continue;
     for (const t of entry.turns) {
       if (allowedSlugs && (!t.slug || !allowedSlugs.has(String(t.slug).toLowerCase()))) continue;
       out.push(t);
@@ -976,6 +1375,28 @@ function buildRows(turns) {
   return [...map.values()].sort((a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : 0));
 }
 
+// Hour mode's rows: the same bucket, keyed on a rolling hour instead of a
+// local day. Hour k covers [sinceMs + k*1h, sinceMs + (k+1)*1h), so the hours
+// follow the range the page asked for (a "last 24 hours" chart ends at now),
+// not the wall clock. `hourStart` is the bucket's first instant; `day` is that
+// instant's local day, so a reader that only knows day rows still places it.
+// Callers hand in turns already filtered to [sinceMs, untilMs).
+function buildHourRows(turns, sinceMs, tzOffset) {
+  const map = new Map();
+  for (const t of turns) {
+    const k = Math.floor((t.ts - sinceMs) / HOUR_MS);
+    const key = JSON.stringify([k, t.engine, t.model]);
+    let row = map.get(key);
+    if (!row) {
+      const startMs = sinceMs + k * HOUR_MS;
+      row = { k, bucket: emptyBucket({ hourStart: new Date(startMs).toISOString(), day: dayKey(startMs, tzOffset), engine: t.engine, model: t.model }) };
+      map.set(key, row);
+    }
+    addBucket(row.bucket, t);
+  }
+  return [...map.values()].sort((a, b) => a.k - b.k).map((r) => r.bucket);
+}
+
 // byModelMap is an internal Map(model -> bucket), converted to the public
 // `byModel[]` array (and `models[]`, derived from it) at the end of
 // buildSessions. Insertion order == first-seen-in-turns order, same as the
@@ -1036,8 +1457,9 @@ function buildSessions(turns) {
 
 /* ================= public API ================= */
 
-// -> { rows, sessions, meta }. claudeRoot/codexRoot are injectable (default
-// ~/.claude/projects and $CODEX_HOME|~/.codex/sessions) so the self-check
+// -> { rows, sessions, meta }. claudeRoot/codexRoot/grokRoot are injectable
+// (default ~/.claude/projects, $CODEX_HOME|~/.codex/sessions and
+// $GROK_HOME|~/.grok/sessions) so the self-check
 // below can exercise the walk, the subagents/ recursion, and the .zst path
 // end-to-end against a temp-dir fixture instead of whatever ~/.claude happens
 // to exist on the machine running it (fails on CI otherwise).
@@ -1052,17 +1474,37 @@ function buildSessions(turns) {
 // master.js, agent/capabilities.js) derive this from the SAME ':'-keyed
 // override store the sidebar/projects.js gates on, so the two views can never
 // silently disagree about what's "added".
+//
+// resolution: absent or 'day' is everything above. 'hour' needs sinceTime and
+// untilTime (ISO instants) and answers for the turns with
+// sinceTime <= ts < untilTime: rows carry `hourStart` as well as `day` (see
+// buildHourRows), sessions are built from the same turns, and meta names the
+// three arguments back. from/to are still required and still validated, but
+// they select nothing in hour mode: they are there for the callers that only
+// know days (the plan's quota check, and an older agent, which ignores the new
+// arguments and answers with day rows). How long the span may be is the HTTP
+// boundary's rule (lib/usage-query.js), not this file's.
 async function getUsage(opts = {}) {
   const {
     from, to, tzOffset = 0,
     claudeRoot = DEFAULT_CLAUDE_ROOT,
     codexRoot = DEFAULT_CODEX_ROOT,
+    grokRoot = DEFAULT_GROK_ROOT,
+    agyRoot = DEFAULT_AGY_ROOT,
     projects = null,
+    resolution = 'day', sinceTime, untilTime,
   } = opts || {};
 
   assertValidDayString(from, 'from');
   assertValidDayString(to, 'to');
   assertValidTzOffset(tzOffset);
+  if (resolution !== 'day' && resolution !== 'hour') {
+    throw new Error(`usage: resolution must be 'day' or 'hour', got ${JSON.stringify(resolution)}`);
+  }
+  const hourly = resolution === 'hour';
+  const sinceMs = hourly ? instantMs(sinceTime, 'sinceTime') : 0;
+  const untilMs = hourly ? instantMs(untilTime, 'untilTime') : 0;
+  if (hourly && !(untilMs > sinceMs)) throw new Error('usage: untilTime must be after sinceTime');
 
   // Re-lowercase defensively rather than trusting the caller — a caller bug
   // upstream of this file would otherwise silently show/hide the wrong
@@ -1071,16 +1513,28 @@ async function getUsage(opts = {}) {
   const allowedSlugs = Array.isArray(projects) ? new Set(projects.map((p) => String(p).toLowerCase())) : null;
 
   const t0 = Date.now();
-  const { scannedFiles, cachedFiles, skippedTurns, unreadableFiles } = await scanAll(claudeRoot, codexRoot, allowedSlugs);
+  const { scannedFiles, cachedFiles, skippedTurns, unreadableFiles } = await scanAll(claudeRoot, codexRoot, grokRoot, allowedSlugs, agyRoot);
 
-  const withDay = dedupeGlobal(collectTurns(claudeRoot, codexRoot, allowedSlugs)).map((t) => ({ ...t, day: dayKey(t.ts, tzOffset) }));
-  const inRange = withDay.filter((t) => t.day >= from && t.day <= to);
+  // Deduped over the WHOLE corpus first, then cut to the range, in both modes:
+  // who owns a forked turn must not depend on which range was asked for.
+  const deduped = dedupeGlobal(collectTurns(claudeRoot, codexRoot, grokRoot, allowedSlugs, agyRoot));
+  let rows, inRange;
+  if (hourly) {
+    inRange = deduped.filter((t) => t.ts >= sinceMs && t.ts < untilMs);
+    rows = buildHourRows(inRange, sinceMs, tzOffset);
+  } else {
+    const withDay = deduped.map((t) => ({ ...t, day: dayKey(t.ts, tzOffset) }));
+    inRange = withDay.filter((t) => t.day >= from && t.day <= to);
+    rows = buildRows(inRange);
+  }
 
   return {
-    rows: buildRows(inRange),
+    rows,
     sessions: buildSessions(inRange),
     meta: {
       scannedFiles, cachedFiles, from, to, tzOffset,
+      // Hour mode only, so a day answer is the one it always was.
+      ...(hourly ? { resolution: 'hour', sinceTime: new Date(sinceMs).toISOString(), untilTime: new Date(untilMs).toISOString() } : {}),
       scanMs: Date.now() - t0,
       // skipped: turns dropped for an unparseable timestamp (see
       // scanClaudeText/scanCodexText) — visible rather than silently
@@ -1123,6 +1577,13 @@ if (require.main === module) {
   const assert = require('assert');
   const os2 = require('os');
 
+  // Every check below scans temp-dir fixtures and nothing else. A check that
+  // names no grokRoot gets one that does not exist, so none of them reads this
+  // machine's own ~/.grok (the default) and comes out different from box to box.
+  const NO_GROK = path.join(os2.tmpdir(), `usage-selfcheck-no-grok-${process.pid}`);
+  const scanUsage = module.exports.getUsage;
+  const getUsage = (opts) => scanUsage({ grokRoot: NO_GROK, agyRoot: null, ...opts });
+
   function mkClaudeFixture() {
     return fs.mkdtempSync(path.join(os2.tmpdir(), 'usage-claude-'));
   }
@@ -1139,6 +1600,18 @@ if (require.main === module) {
     return {
       type: 'assistant', isSidechain, sessionId, cwd, timestamp: ts,
       message: { id, model, usage },
+    };
+  }
+
+  // One Grok `turn_completed` line, in the shape scanGrokText's comment mirrors.
+  // `ms` is _meta.agentTimestampMs; `seconds` is the top-level timestamp, used
+  // when a record has no _meta clock. No promptId means no prompt_id key at all.
+  function grokLine({ sessionId, promptId = null, ms = null, seconds = null, usage }) {
+    const update = { sessionUpdate: 'turn_completed', ...(promptId ? { prompt_id: promptId } : {}), stop_reason: 'end_turn', usage };
+    return {
+      ...(seconds != null ? { timestamp: seconds } : ms != null ? { timestamp: Math.floor(ms / 1000) } : {}),
+      method: '_x.ai/session/update',
+      params: { sessionId, update, _meta: ms != null ? { eventId: `${sessionId}-1`, agentTimestampMs: ms } : { eventId: `${sessionId}-1` } },
     };
   }
 
@@ -1748,6 +2221,222 @@ if (require.main === module) {
           }
         }
         fs.rmSync(root, { recursive: true, force: true });
+      })
+      // ---- Grok (landmine 6) and hour resolution. Fixtures are synthetic: no
+      // real Grok usage existed on the dev box. grokLine() writes the record
+      // shape scanGrokText's comment mirrors.
+      //
+      // (t) one prompt on two models is booked per model, from each model's
+      // own totals, and the top-level totals (their sum) are NOT added on top.
+      // inputTokens includes the cached read and the cache write, so fresh is
+      // what is left; reasoning is inside output and never added. A record
+      // with no split books under 'grok', dated from the top-level seconds
+      // `timestamp` when _meta has no clock. An all-zero record is no turn.
+      // A torn final line is skipped and the lines above it still count.
+      .then(async () => {
+        const root = fs.mkdtempSync(path.join(os2.tmpdir(), 'usage-grok-t-'));
+        const day = '2026-09-01';
+        const cwd = '/home/user/grok project';
+        const sid = '01a25286-0000-7000-8000-000000000001';
+        const file = path.join(root, encodeURIComponent(cwd), sid, 'updates.jsonl');
+        const at = Date.parse(`${day}T10:00:00.000Z`);
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, [
+          JSON.stringify({ method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'not usage, mentions turn_completed in passing' } } } }),
+          JSON.stringify(grokLine({ sessionId: sid, promptId: 'p1', ms: at, usage: {
+            inputTokens: 1500, outputTokens: 70, cachedReadTokens: 600, cacheCreationTokens: 200, reasoningTokens: 30, modelCalls: 3,
+            modelUsage: {
+              'grok-4.5': { inputTokens: 1000, outputTokens: 50, cachedReadTokens: 600, cacheCreationTokens: 100, reasoningTokens: 30, modelCalls: 2 },
+              'grok-code-fast': { inputTokens: 500, outputTokens: 20, cachedReadTokens: 0, cacheCreationTokens: 100, reasoningTokens: 0, modelCalls: 1 },
+            },
+          } })),
+          JSON.stringify(grokLine({ sessionId: sid, promptId: 'p2', seconds: Math.floor(at / 1000) + 60, usage: { inputTokens: 300, outputTokens: 9, cachedReadTokens: 100 } })),
+          JSON.stringify(grokLine({ sessionId: sid, promptId: 'p3', ms: at + 120000, usage: { inputTokens: 0, outputTokens: 0, modelUsage: { 'grok-4.5': { inputTokens: 0, outputTokens: 0 } } } })),
+          '{"method":"session/update","params":{"sessionId":"' + sid + '","update":{"sessionUpdate":"turn_completed","prompt_id":"p4","usage":{"inputTokens":999999', // torn
+        ].join('\n'));
+
+        const nowhere = path.join(root, 'nowhere');
+        const res = await getUsage({ from: day, to: day, tzOffset: 0, claudeRoot: nowhere, codexRoot: nowhere, grokRoot: root });
+        const row = (model) => res.rows.find((r) => r.engine === 'grok' && r.model === model);
+        const tokens = ({ turns, fresh, cacheRead, cacheCreate, cc1h, cc5m, output }) => ({ turns, fresh, cacheRead, cacheCreate, cc1h, cc5m, output });
+        assert.deepStrictEqual(res.rows.map((r) => r.model).sort(), ['grok', 'grok-4.5', 'grok-code-fast'], '(t) one row per model, the no-split record under grok');
+        assert.deepStrictEqual(tokens(row('grok-4.5')), { turns: 1, fresh: 300, cacheRead: 600, cacheCreate: 100, cc1h: 0, cc5m: 0, output: 50 }, '(t) fresh = 1000 input - 600 read - 100 written; output is 50, reasoning not added');
+        assert.deepStrictEqual(tokens(row('grok-code-fast')), { turns: 1, fresh: 400, cacheRead: 0, cacheCreate: 100, cc1h: 0, cc5m: 0, output: 20 }, '(t) the second model is booked from its own totals');
+        assert.deepStrictEqual(tokens(row('grok')), { turns: 1, fresh: 200, cacheRead: 100, cacheCreate: 0, cc1h: 0, cc5m: 0, output: 9 }, '(t) no split: one turn under grok, dated from the seconds timestamp');
+        assert.strictEqual(res.rows.reduce((n, r) => n + r.fresh + r.cacheRead + r.cacheCreate, 0), 1500 + 300, '(t) all input adds up to the two records, the split record not doubled by its top level');
+        assert.strictEqual(res.sessions.length, 1, '(t) one session');
+        const sess = res.sessions[0];
+        assert.strictEqual(sess.sessionId, sid, '(t) the session is the directory name');
+        assert.strictEqual(sess.engine, 'grok');
+        assert.strictEqual(sess.project, cwd, '(t) project is the decoded directory name');
+        assert.strictEqual(sess.slug, slugForCwd(cwd), '(t) slug is slugForCwd of it, the sidebar function');
+        assert.strictEqual(sess.turns, 3, '(t) three turns: two models of p1 and p2; the zero record and the torn line are none');
+        assert.strictEqual(sess.lastTs, new Date(at + 60000).toISOString(), '(t) p2 sits a minute after p1, read from seconds');
+        assert.strictEqual(res.meta.skipped, 0);
+        assert.strictEqual(res.meta.unreadable, 0);
+        fs.rmSync(root, { recursive: true, force: true });
+      })
+      // (u) a re-read never counts twice: the same scan again (cache hit), a
+      // line written twice in one file, the same record copied into a second
+      // session directory, and a scan resumed after an append all leave one
+      // turn per (session, prompt, instant, model). Two records with NO
+      // prompt_id are the opposite case: nothing tells them apart from two
+      // real prompts, so both count, and still only once each on a re-scan.
+      .then(async () => {
+        const root = fs.mkdtempSync(path.join(os2.tmpdir(), 'usage-grok-u-'));
+        const day = '2026-09-02';
+        const cwd = '/repo/dedupe';
+        const sid = '01a25286-0000-7000-8000-000000000002';
+        const copy = '01a25286-0000-7000-8000-000000000003';
+        const at = Date.parse(`${day}T08:00:00.000Z`);
+        const p1 = grokLine({ sessionId: sid, promptId: 'p1', ms: at, usage: { inputTokens: 100, outputTokens: 10, modelUsage: { 'grok-4.5': { inputTokens: 100, outputTokens: 10 } } } });
+        const anon = grokLine({ sessionId: sid, ms: at + 1000, usage: { inputTokens: 7, outputTokens: 1 } });
+        const file = path.join(root, encodeURIComponent(cwd), sid, 'updates.jsonl');
+        writeFile(file, [p1, p1, anon, anon]);
+        writeFile(path.join(root, encodeURIComponent(cwd), copy, 'updates.jsonl'), [p1]); // same wire sessionId, prompt and instant
+        const nowhere = path.join(root, 'nowhere');
+        const read = () => getUsage({ from: day, to: day, tzOffset: 0, claudeRoot: nowhere, codexRoot: nowhere, grokRoot: root });
+        const sum = (res) => res.rows.reduce((a, r) => ({ turns: a.turns + r.turns, fresh: a.fresh + r.fresh, output: a.output + r.output }), { turns: 0, fresh: 0, output: 0 });
+
+        const first = await read();
+        assert.deepStrictEqual(sum(first), { turns: 3, fresh: 100 + 7 + 7, output: 10 + 1 + 1 }, '(u) p1 once out of three copies, each id-less record once');
+        assert.strictEqual(first.sessions.find((s) => s.sessionId === copy), undefined, '(u) the copy owns nothing: the smaller session id keeps the turn');
+        const again = await read();
+        assert.deepStrictEqual(sum(again), sum(first), '(u) a second scan of unchanged files adds nothing');
+        assert.strictEqual(again.meta.scannedFiles, 0, '(u) and it was served from the per-file cache');
+
+        // An append resumes the scan past what was read. The id-less counter
+        // carries over, so the new id-less record is a third one, not a repeat
+        // of the first, and the repeated p1 is still p1.
+        fs.appendFileSync(file, [p1, anon, grokLine({ sessionId: sid, promptId: 'p2', ms: at + 2000, usage: { inputTokens: 40, outputTokens: 4 } })].map((l) => JSON.stringify(l)).join('\n') + '\n');
+        const grown = await read();
+        assert.deepStrictEqual(sum(grown), { turns: 5, fresh: 100 + 7 * 3 + 40, output: 10 + 3 + 4 }, '(u) after the append: p1 once, three id-less records, p2');
+        fs.rmSync(root, { recursive: true, force: true });
+      })
+      // (v) the allowlist, Grok half. A directory whose decoded cwd is not an
+      // added project is never readdir-ed (its absurd total proves the filter,
+      // the spy proves the skip), and a directory name that does not decode is
+      // skipped and counted as unreadable, with or without a filter.
+      .then(async () => {
+        const root = fs.mkdtempSync(path.join(os2.tmpdir(), 'usage-grok-v-'));
+        const day = '2026-09-03';
+        const at = Date.parse(`${day}T10:00:00.000Z`);
+        const cwdAllowed = '/home/user/allowed-project';
+        const cwdExcluded = '/home/user/excluded-project';
+        const sidAllowed = '01a25286-0000-7000-8000-000000000004';
+        const sidExcluded = '01a25286-0000-7000-8000-000000000005';
+        writeFile(path.join(root, encodeURIComponent(cwdAllowed), sidAllowed, 'updates.jsonl'), [grokLine({ sessionId: sidAllowed, promptId: 'p1', ms: at, usage: { inputTokens: 5, outputTokens: 7 } })]);
+        writeFile(path.join(root, encodeURIComponent(cwdExcluded), sidExcluded, 'updates.jsonl'), [grokLine({ sessionId: sidExcluded, promptId: 'p1', ms: at, usage: { inputTokens: 999999, outputTokens: 999999 } })]);
+        writeFile(path.join(root, '%E0%A4%A', 'bad-session', 'updates.jsonl'), [grokLine({ sessionId: 'bad-session', promptId: 'p1', ms: at, usage: { inputTokens: 888888, outputTokens: 888888 } })]);
+        // A session with no updates.jsonl yet (summary.json only) is not a file to count either way.
+        writeFile(path.join(root, encodeURIComponent(cwdAllowed), 'no-updates-yet', 'summary.json'), [{ info: { cwd: cwdAllowed } }]);
+        const nowhere = path.join(root, 'nowhere');
+
+        const seenReaddirPaths = [];
+        const origReaddir = fsp.readdir;
+        fsp.readdir = (p, ...rest) => { seenReaddirPaths.push(String(p)); return origReaddir.call(fsp, p, ...rest); };
+        let res;
+        try {
+          res = await getUsage({ from: day, to: day, tzOffset: 0, claudeRoot: nowhere, codexRoot: nowhere, grokRoot: root, projects: [slugForCwd(cwdAllowed).toLowerCase()] });
+        } finally {
+          fsp.readdir = origReaddir;
+        }
+        assert.strictEqual(res.rows.length, 1, '(v) one row: the allowed project');
+        assert.strictEqual(res.rows[0].output, 7, '(v) the excluded project (999999) and the undecodable directory (888888) add nothing');
+        assert.deepStrictEqual(res.sessions.map((s) => s.sessionId), [sidAllowed], '(v) only the allowed session');
+        assert.strictEqual(res.meta.unreadable, 1, '(v) the directory that does not decode is counted, not silently dropped');
+        const excludedDir = path.join(root, encodeURIComponent(cwdExcluded));
+        assert.ok(!seenReaddirPaths.some((p) => p === excludedDir || p.startsWith(excludedDir + path.sep)), '(v) the excluded directory is never readdir-ed');
+
+        // No filter: the excluded project is back, the undecodable one never is.
+        const all = await getUsage({ from: day, to: day, tzOffset: 0, claudeRoot: nowhere, codexRoot: nowhere, grokRoot: root });
+        assert.strictEqual(all.rows.reduce((n, r) => n + r.output, 0), 7 + 999999, '(v) without a filter both projects count');
+        assert.strictEqual(all.meta.unreadable, 1);
+        // And the filter again, AFTER the cache holds the excluded project's
+        // turns: collectTurns re-filters on each turn's slug (landmine 5).
+        const back = await getUsage({ from: day, to: day, tzOffset: 0, claudeRoot: nowhere, codexRoot: nowhere, grokRoot: root, projects: [slugForCwd(cwdAllowed).toLowerCase()] });
+        assert.strictEqual(back.rows.reduce((n, r) => n + r.output, 0), 7, '(v) a warm cache does not leak the excluded project past the filter');
+        fs.rmSync(root, { recursive: true, force: true });
+      })
+      // (w) hour resolution, one turn of each kind that matters. Hours roll
+      // from sinceTime (:30 here, so no bucket starts on the wall clock's
+      // hour); sinceTime is inside the range and untilTime is outside it; a
+      // row carries hourStart AND the local day of that instant; rows come
+      // sorted by hourStart; sessions hold only what fell in the range; meta
+      // names the three arguments. The same fixture in day mode has none of
+      // the new keys anywhere.
+      .then(async () => {
+        const root = fs.mkdtempSync(path.join(os2.tmpdir(), 'usage-hour-w-'));
+        const claudeRoot = path.join(root, 'claude');
+        const grokRoot = path.join(root, 'grok');
+        const nowhere = path.join(root, 'nowhere');
+        const since = '2026-09-10T18:30:00.000Z';
+        const until = '2026-09-11T18:30:00.000Z';
+        const sinceMs = Date.parse(since);
+        const csid = 'aaaaaaaa-5555-5555-5555-000000000030';
+        const gsid = '01a25286-0000-7000-8000-000000000006';
+        const gcwd = '/repo/hour';
+        writeFile(path.join(claudeRoot, 'slugW', `${csid}.jsonl`), [
+          claudeAssistantLine({ sessionId: csid, id: 'msg_W_BEFORE', ts: '2026-09-10T18:29:59.999Z', output: 100000 }), // one ms early
+          claudeAssistantLine({ sessionId: csid, id: 'msg_W_FIRST', ts: since, input: 1, output: 2 }), // exactly sinceTime: in, hour 0
+          claudeAssistantLine({ sessionId: csid, id: 'msg_W_H0', ts: '2026-09-10T19:29:59.999Z', input: 10, output: 20 }), // last ms of hour 0
+          claudeAssistantLine({ sessionId: csid, id: 'msg_W_H1', ts: '2026-09-10T19:30:00.000Z', input: 100, output: 200 }), // first ms of hour 1
+          claudeAssistantLine({ sessionId: csid, id: 'msg_W_LAST', ts: '2026-09-11T18:29:59.999Z', output: 5 }), // last ms of hour 23
+          claudeAssistantLine({ sessionId: csid, id: 'msg_W_AFTER', ts: until, output: 100000 }), // exactly untilTime: out
+        ]);
+        writeFile(path.join(grokRoot, encodeURIComponent(gcwd), gsid, 'updates.jsonl'), [
+          grokLine({ sessionId: gsid, promptId: 'p1', ms: Date.parse('2026-09-10T19:45:00.000Z'), usage: { inputTokens: 900, outputTokens: 30, cachedReadTokens: 400, modelUsage: { 'grok-4.5': { inputTokens: 900, outputTokens: 30, cachedReadTokens: 400 } } } }), // hour 1
+          grokLine({ sessionId: gsid, promptId: 'p2', ms: Date.parse('2026-09-12T00:00:00.000Z'), usage: { inputTokens: 100000, outputTokens: 100000 } }), // out
+        ]);
+        const base = { from: '2026-09-10', to: '2026-09-11', tzOffset: -330, claudeRoot, codexRoot: nowhere, grokRoot };
+
+        const res = await getUsage({ ...base, resolution: 'hour', sinceTime: since, untilTime: until });
+        const h = (k) => new Date(sinceMs + k * 3600000).toISOString();
+        assert.deepStrictEqual(res.rows, [
+          { turns: 2, fresh: 11, cacheRead: 0, cacheCreate: 0, cc1h: 0, cc5m: 0, output: 22, hourStart: h(0), day: '2026-09-11', engine: 'claude', model: 'claude-opus-4-8' },
+          { turns: 1, fresh: 100, cacheRead: 0, cacheCreate: 0, cc1h: 0, cc5m: 0, output: 200, hourStart: h(1), day: '2026-09-11', engine: 'claude', model: 'claude-opus-4-8' },
+          { turns: 1, fresh: 500, cacheRead: 400, cacheCreate: 0, cc1h: 0, cc5m: 0, output: 30, hourStart: h(1), day: '2026-09-11', engine: 'grok', model: 'grok-4.5' },
+          { turns: 1, fresh: 0, cacheRead: 0, cacheCreate: 0, cc1h: 0, cc5m: 0, output: 5, hourStart: h(23), day: '2026-09-11', engine: 'claude', model: 'claude-opus-4-8' },
+        ], '(w) the exact hour rows: rolling from :30, sinceTime in, untilTime out, a Grok turn in its hour');
+        assert.strictEqual(h(0), since, '(w) hour 0 starts at sinceTime itself');
+        // 18:30Z is 00:00 the next day in IST (tzOffset -330); in UTC it is still the 10th.
+        const utc = await getUsage({ ...base, tzOffset: 0, resolution: 'hour', sinceTime: since, untilTime: until });
+        assert.deepStrictEqual(utc.rows.map((r) => r.day), ['2026-09-10', '2026-09-10', '2026-09-10', '2026-09-11'], '(w) day is the local day of the bucket start, moved by tzOffset');
+        const bySession = new Map(res.sessions.map((s) => [s.sessionId, s]));
+        assert.strictEqual(bySession.get(csid).turns, 4, '(w) the session counts the four turns in range, not the two outside it');
+        assert.strictEqual(bySession.get(csid).output, 2 + 20 + 200 + 5);
+        assert.strictEqual(bySession.get(gsid).turns, 1, '(w) the Grok session likewise');
+        assert.strictEqual(bySession.get(gsid).fresh, 500);
+        assert.strictEqual(res.meta.resolution, 'hour');
+        assert.strictEqual(res.meta.sinceTime, since);
+        assert.strictEqual(res.meta.untilTime, until);
+        // An offset instant is the same instant; meta answers in the Z form.
+        const offset = await getUsage({ ...base, resolution: 'hour', sinceTime: '2026-09-11T00:00:00+05:30', untilTime: until });
+        assert.strictEqual(offset.meta.sinceTime, since);
+        assert.deepStrictEqual(offset.rows, res.rows, '(w) the same instant in another notation gives the same rows');
+
+        // Day mode on the same files: nothing of hour mode shows.
+        for (const args of [base, { ...base, resolution: 'day' }, { ...base, sinceTime: since, untilTime: until }]) {
+          const dayRes = await getUsage(args);
+          assert.ok(dayRes.rows.length > 0);
+          for (const r of dayRes.rows) assert.deepStrictEqual(Object.keys(r), ['turns', 'fresh', 'cacheRead', 'cacheCreate', 'cc1h', 'cc5m', 'output', 'day', 'engine', 'model'], '(w) a day row has the keys it always had, in the order it had them');
+          assert.deepStrictEqual(Object.keys(dayRes.meta), ['scannedFiles', 'cachedFiles', 'from', 'to', 'tzOffset', 'scanMs', 'skipped', 'unreadable'], '(w) day meta carries no hour keys');
+        }
+
+        await assert.rejects(() => getUsage({ ...base, resolution: 'hour' }), /sinceTime/, '(w) hour needs sinceTime');
+        await assert.rejects(() => getUsage({ ...base, resolution: 'hour', sinceTime: since }), /untilTime/, '(w) and untilTime');
+        await assert.rejects(() => getUsage({ ...base, resolution: 'hour', sinceTime: 'yesterday', untilTime: until }), /sinceTime/, '(w) an instant that does not parse is refused, not turned into Invalid Date');
+        await assert.rejects(() => getUsage({ ...base, resolution: 'hour', sinceTime: until, untilTime: since }), /untilTime must be after/, '(w) a backwards range is refused');
+        await assert.rejects(() => getUsage({ ...base, resolution: 'hour', sinceTime: since, untilTime: since }), /untilTime must be after/, '(w) and an empty one');
+        await assert.rejects(() => getUsage({ ...base, resolution: 'week' }), /resolution/, '(w) an unknown resolution is refused');
+        fs.rmSync(root, { recursive: true, force: true });
+      })
+      // (x) mergeUsage copies a row whole, so an hour row keeps hourStart on
+      // its way through the master, and two machines' same hour stays two rows.
+      .then(() => {
+        const row = { turns: 1, fresh: 1, cacheRead: 0, cacheCreate: 0, cc1h: 0, cc5m: 0, output: 2, hourStart: '2026-09-10T18:30:00.000Z', day: '2026-09-11', engine: 'grok', model: 'grok-4.5' };
+        const merged = mergeUsage([{ host: 'ai', data: { rows: [row], sessions: [] } }, { host: 'pc', data: { rows: [row], sessions: [] } }]);
+        assert.deepStrictEqual(merged.rows, [{ ...row, host: 'ai' }, { ...row, host: 'pc' }], '(x) hourStart survives the merge, per host');
       })
       .then(() => console.log('usage self-check ok'))
       .catch((err) => {

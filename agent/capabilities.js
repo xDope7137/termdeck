@@ -11,7 +11,7 @@ const fsp = require('fs/promises');
 const os = require('os');
 const path = require('path');
 const { execFile } = require('child_process');
-const { registry: DEFAULT_RUNS, checkClaudeArgs, cmdShimSpawn } = require('./engine-runs');
+const { registry: DEFAULT_RUNS, checkClaudeArgs, cmdShimSpawn, killTree } = require('./engine-runs');
 const { scratchRoots } = require('./live-output');
 let engineInstallLib; try { engineInstallLib = require('./engine-install'); } catch { engineInstallLib = null; }
 // The wire protocol, written down: every frame this file answers has a row there
@@ -57,6 +57,7 @@ let sessionSettingsLib; try { sessionSettingsLib = require('./session-settings')
 // rest: an agent that pulled a new capabilities.js before checkpoints.js landed
 // still boots and answers AGENT_OUTDATED for this one op.
 let checkpointsLib; try { checkpointsLib = require('./checkpoints'); } catch { checkpointsLib = null; }
+let agyCheckpointsLib; try { agyCheckpointsLib = require('./agy-checkpoints'); } catch { agyCheckpointsLib = null; }
 // Read-only browsing of a session's PROJECT folder — the one READ that lands
 // outside the transcript roots, and the module that IS its confinement. Guarded
 // like the rest: an agent that pulled a new capabilities.js before this file
@@ -99,6 +100,9 @@ if (accountsLib) {
 // under the outgoing account, and serving them under the incoming account's name
 // is exactly the mislabelling this hook exists to prevent.
 let codexAccountsLib; try { codexAccountsLib = require('./codex-accounts'); } catch { codexAccountsLib = null; }
+// Antigravity's sign-in from the dashboard (`agy acp --login`) and its login state.
+// Absent from an install that predates it, which keeps the old login.json read.
+let agyLoginLib; try { agyLoginLib = require('./antigravity-login'); } catch { agyLoginLib = null; }
 if (codexAccountsLib) {
   codexAccountsLib.setInvalidateHooks({
     invalidateModels: () => {},
@@ -129,6 +133,11 @@ const DEFAULT_ROOTS = {
   // tunnel, so only its SESSIONS SUBTREE becomes a root: the one thing the master
   // needs to render transcripts (mirrors lib/grok-data.js's SESSIONS_DIR).
   grokDir: process.env.GROK_HOME || path.join(os.homedir(), '.grok'),
+  // Antigravity keeps its conversations as SQLite files nobody outside it can read,
+  // so the history Termdeck renders is a journal the agent writes itself
+  // (lib/antigravity-journal.js), in Termdeck's own state dir and never in Google's
+  // ~/.gemini. Like Grok, only the SESSIONS SUBTREE becomes a root.
+  agyDir: process.env.TERMDECK_ANTIGRAVITY_HOME || path.join(process.env.TERMDECK_HOME || path.join(os.homedir(), '.termdeck'), 'antigravity'),
 };
 
 // Defense in depth (on top of the root scoping above, not instead of it): refuse these
@@ -156,15 +165,38 @@ const deniedName = (rp) => {
   return DENYLIST_BASENAMES.has(b) || DENYLIST_PREFIXES.some((p) => b.startsWith(p));
 };
 
-// One confinement: the three roots, resolved through their own symlinks once, and
+// A root's real path when it does not exist yet: the nearest folder that does,
+// resolved, with the rest re-appended. The Antigravity journal tree is made by the
+// first chat, long after this runs, and a state dir behind a symlink would otherwise
+// be remembered by its unresolved name and refuse every read under it.
+function realOrNearest(p) {
+  const abs = path.resolve(p);
+  const tail = [];
+  let cur = abs;
+  for (;;) {
+    try { return path.join(fs.realpathSync(cur), ...tail); } catch {}
+    const up = path.dirname(cur);
+    if (up === cur) return abs;
+    tail.unshift(path.basename(cur));
+    cur = up;
+  }
+}
+
+// One confinement: the roots, resolved through their own symlinks once, and
 // every question this file asks about a path. A guard anywhere below goes through
 // the `confined` of the confinement it was built with, never a module constant, so
 // two of these can answer about two different fixtures in one process.
 function makeConfinement(roots = {}) {
   const dirs = { ...DEFAULT_ROOTS, ...roots };
-  const ROOTS = [dirs.claudeDir, dirs.codexHome, path.join(dirs.grokDir, 'sessions')];
+  // A fixture that names its own roots and no agyDir gets NO Antigravity root, not
+  // the real home's: a test must never be able to read or write this box's journals
+  // because it forgot a fourth key.
+  if (Object.keys(roots).length && !roots.agyDir) dirs.agyDir = null;
+  const agySessions = dirs.agyDir ? path.join(dirs.agyDir, 'sessions') : null;
+  // Antigravity's goes LAST: the master reads this array by position.
+  const ROOTS = [dirs.claudeDir, dirs.codexHome, path.join(dirs.grokDir, 'sessions'), ...(agySessions ? [agySessions] : [])];
   // Resolve the roots' own symlinks once at startup so the prefix check compares real paths.
-  const REAL_ROOTS = ROOTS.map((r) => { try { return fs.realpathSync(r); } catch { return path.resolve(r); } });
+  const REAL_ROOTS = ROOTS.map((r) => (r === agySessions ? realOrNearest(r) : (() => { try { return fs.realpathSync(r); } catch { return path.resolve(r); } })()));
 
   const within = (rp) => REAL_ROOTS.some((r) => rp === r || rp.startsWith(r + path.sep));
   const rootOf = (rp) => REAL_ROOTS.find((r) => rp === r || rp.startsWith(r + path.sep));
@@ -196,7 +228,8 @@ function makeConfinement(roots = {}) {
     path.join(dirs.codexHome, 'sessions'),
     path.join(dirs.codexHome, 'archived_sessions'),
     path.join(dirs.grokDir, 'sessions'),
-  ].map((r) => { try { return fs.realpathSync(r); } catch { return path.resolve(r); } });
+    ...(agySessions ? [agySessions] : []),
+  ].map((r) => (r === agySessions ? realOrNearest(r) : (() => { try { return fs.realpathSync(r); } catch { return path.resolve(r); } })()));
   const inSessionTree = (rp) => SESSION_TREES.some((r) => rp.startsWith(r + path.sep));
 
   return { dirs, ROOTS, REAL_ROOTS, within, rootOf, confined, inSessionTree };
@@ -210,6 +243,7 @@ const { ROOTS, REAL_ROOTS, rootOf, confined, inSessionTree } = DEFAULT_CONFINEME
 const CLAUDE_DIR = DEFAULT_CONFINEMENT.dirs.claudeDir;
 const CODEX_HOME = DEFAULT_CONFINEMENT.dirs.codexHome;
 const GROK_DIR = DEFAULT_CONFINEMENT.dirs.grokDir;
+const AGY_DIR = DEFAULT_CONFINEMENT.dirs.agyDir;
 
 // Background-shell output files. These are the one READ that lands outside the
 // transcript roots AND takes a path from the master, so the rule has to be tight
@@ -381,7 +415,8 @@ function headIo() {
 // a fact about where the engine puts its files rather than how it names them.
 function indexCandidate(kind, root, dir, name) {
   // Grok: <root>/<group>/<sessionId>/updates.jsonl — the filename is the constant.
-  if (kind === 'grok') return name === 'updates.jsonl';
+  // Antigravity's journal is written in the same layout (lib/antigravity-journal.js).
+  if (kind === 'grok' || kind === 'antigravity') return name === 'updates.jsonl';
   // Codex: rollouts nest under dated directories, so depth is not a signal;
   // a warm rollout is .jsonl and an archived one is .jsonl.zst.
   if (kind === 'codex') return name.endsWith('.jsonl') || name.endsWith('.jsonl.zst');
@@ -398,18 +433,68 @@ function indexCandidate(kind, root, dir, name) {
 // standalone install's bin (mirrors this box's ~/.codex/packages/.../bin/codex), then PATH.
 // Returns an absolute path when found (so fs.existsSync gives an accurate availability
 // flag); falls back to the bare name for spawn's own PATH lookup.
+// The file an engine's CLI is called, where it is not the engine's own name.
+const ENGINE_BINARY = { antigravity: 'agy' };
+// exe -> { key, version }: each binary's `--version` line, until its file changes.
+// Up here because resolveEngine can read it while the module is still loading.
+const versionMemo = new Map();
 function resolveEngine(kind, envVar, extraDirs = [], lastDirs = []) {
   if (process.env[envVar]) return process.env[envVar];
-  const names = process.platform === 'win32' ? [`${kind}.exe`, `${kind}.cmd`, kind] : [kind];
+  const bin = ENGINE_BINARY[kind] || kind;
+  const names = process.platform === 'win32' ? [`${bin}.exe`, `${bin}.cmd`, bin] : [bin];
   const dirs = [path.join(os.homedir(), '.local', 'bin'), ...extraDirs, ...(process.env.PATH || process.env.Path || '').split(path.delimiter), ...lastDirs];
+  const found = [];
   for (const dir of dirs) {
     if (!dir) continue;
     for (const name of names) {
       const full = path.join(dir, name);
-      try { if (fs.statSync(full).isFile()) return full; } catch {} // statSync follows the ~/.local/bin symlink
+      try { if (fs.statSync(full).isFile() && !found.includes(full)) found.push(full); } catch {} // statSync follows the ~/.local/bin symlink
     }
+    // Every other engine takes the first hit, as a shell would. Grok keeps
+    // looking: see grokPick below.
+    if (found.length && kind !== 'grok') return found[0];
   }
+  if (kind === 'grok' && found.length) return grokPick(found);
   return names[0]; // not found on disk — let spawn try PATH; the availability flag reads false
+}
+
+// Two programs are called `grok`: xAI's CLI, the one Termdeck drives, and the
+// community @vibe-kit/grok-cli an earlier Termdeck installed, which has no
+// `agent stdio`. Taking the first on the search path, as for every other engine,
+// meant a box with both read "Grok not installed" whenever the community copy
+// sat earlier, while a connection with a different PATH found the real one
+// (bugreports #5). So with more than one candidate, the first that answers
+// `--version` the way xAI's does wins. One candidate is returned as it is, with
+// no spawn: cliStatus checks it anyway and says plainly when it is the other one.
+const OFFICIAL_GROK_VERSION = /^grok\s+v?\d/i;
+function grokPick(found) {
+  if (found.length === 1) return found[0];
+  return found.find((exe) => grokIsOfficial(exe) === true) || found[0];
+}
+
+// true / false from the version line, null when it could not be run. Memoized
+// on the file's stat in versionMemo, so a file is asked once until it changes,
+// and the async runVersion that cliStatus calls reads the same answer.
+function grokIsOfficial(exe) {
+  const version = versionSync(exe);
+  return version == null ? null : OFFICIAL_GROK_VERSION.test(version);
+}
+function versionSync(exe) {
+  const key = statKey(exe);
+  if (!key) return null;
+  const hit = versionMemo.get(exe);
+  if (hit && hit.key === key) return hit.version;
+  try {
+    const win = process.platform === 'win32' && /\.(cmd|bat)$/i.test(exe);
+    const out = require('child_process').execFileSync(win ? `"${exe}"` : exe, ['--version'], {
+      timeout: 8000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, ...(win ? { shell: true } : {}),
+    });
+    const version = (String(out || '').trim().split('\n')[0] || '').slice(0, 80) || null;
+    if (version) versionMemo.set(exe, { key, version });
+    return version;
+  } catch {
+    return null;
+  }
 }
 
 // Live, not resolved once. This used to be a plain object filled at module load,
@@ -426,6 +511,9 @@ const ENGINE_CANDIDATES = {
     () => [path.join(CODEX_HOME, 'packages', 'app-server-daemon', 'current', 'bin')]],
   // Candidate order: env override, ~/.local/bin, ~/.grok/bin, PATH.
   grok: ['TERMDECK_GROK_EXE', () => [path.join(GROK_DIR, 'bin')]],
+  // Google's installer puts `agy` in ~/.local/bin (already the first folder tried),
+  // and in %LOCALAPPDATA%\agy\bin on Windows.
+  antigravity: ['TERMDECK_ANTIGRAVITY_EXE', () => (process.env.LOCALAPPDATA ? [path.join(process.env.LOCALAPPDATA, 'agy', 'bin')] : [])],
 };
 const engineMemo = {};
 function isExeFile(p) {
@@ -435,7 +523,10 @@ function engineExe(kind) {
   const [envVar, extra, last] = ENGINE_CANDIDATES[kind];
   if (process.env[envVar]) return process.env[envVar];
   const prev = engineMemo[kind];
-  if (prev && isExeFile(prev)) return prev;
+  // A remembered grok that is the community CLI is not kept: an xAI install
+  // added since, or a folder the finder has just put on PATH, has to win the
+  // next read. A file already asked costs a stat, not a spawn (versionMemo).
+  if (prev && isExeFile(prev) && !(kind === 'grok' && grokOther(prev))) return prev;
   return (engineMemo[kind] = resolveEngine(kind, envVar, extra(), last ? last() : []));
 }
 const ENGINES = {};
@@ -445,14 +536,34 @@ for (const kind of Object.keys(ENGINE_CANDIDATES)) {
 // The search past the fixed folders (agent/engine-install.js createFinder): the
 // user's shell PATH and running engines, only while an engine is missing. agent.js
 // runs it at start and on a slow timer, Recheck runs it on demand.
+// Only the version line already read for this file: never a spawn per getter.
+function grokOther(exe) {
+  const hit = versionMemo.get(exe);
+  return !!(hit && hit.key === statKey(exe) && !OFFICIAL_GROK_VERSION.test(hit.version));
+}
 const findEngines = engineInstallLib && engineInstallLib.createFinder
-  ? engineInstallLib.createFinder({ missing: () => Object.keys(ENGINE_CANDIDATES).filter((k) => !isExeFile(ENGINES[k])) })
+  ? engineInstallLib.createFinder({
+    // A grok already known to be the community CLI (its version line, read by
+    // cliStatus) counts as missing, so the search through the shell's PATH runs
+    // and can find xAI's copy where the agent's own PATH does not reach. Known,
+    // never asked here: this runs for engines that are switched off too, and an
+    // off engine is never spawned (scripts/engines-off-check.js).
+    missing: () => Object.keys(ENGINE_CANDIDATES).filter((k) => {
+      const exe = ENGINES[k];
+      if (!isExeFile(exe)) return true;
+      return k === 'grok' && !process.env.TERMDECK_GROK_EXE && grokOther(exe);
+    }),
+    // A running engine is recognised by its file's name, and Antigravity's is `agy`.
+    running: (kinds, o) => engineInstallLib.runningDirs(kinds.map((k) => ENGINE_BINARY[k] || k), o),
+  })
   : async () => {};
 // limits.js spawns a short-lived `codex app-server` to read live usage; hand it
 // the resolver used here so there is one answer to "which codex" on this box.
 // A function, not a path, so a CLI installed later reaches these modules too.
 try { require('./limits').setCodexExe(() => ENGINES.codex); } catch {}
+try { const l = require('./limits'); l.setAgyExe(() => ENGINES.antigravity); if (l.setAgyDir) l.setAgyDir(() => AGY_DIR); } catch {}
 try { require('./codex-accounts').setCodexExe(() => ENGINES.codex); } catch {}
+if (agyLoginLib) { agyLoginLib.setAgyExe(() => ENGINES.antigravity); agyLoginLib.setAgyDir(AGY_DIR); }
 // On the native harness (agent/codex-harness.js) the machine has ONE long-lived
 // codex app-server, the one the turns run on, and the limits and accounts modules
 // ask it instead of spawning their own: the process asking is the one holding the
@@ -708,7 +819,7 @@ async function getClaudeModels() {
 // `npm -g update` rewrites the file, the stat changes, and the next ask probes
 // again. A stat is microseconds. An in-place edit that preserved both mtime and
 // size would read stale, which is a thing no installer does.
-const versionMemo = new Map(); // exe -> { key, version }
+// versionMemo is declared with the engine resolver above, which reads it first.
 
 function statKey(exe) {
   try {
@@ -754,6 +865,30 @@ function grokLogin() {
     }
   } catch {}
   return { loggedIn: false };
+}
+
+// Antigravity's sign-in is not a file this box can read: `agy` keeps its Google
+// login in the OS keyring, or in a token file whose place depends on how the
+// machine was reached. So the answer is `null` (could not tell, never "signed
+// out") with two exceptions that ARE on disk:
+//   - settings.json says modelProvider "gemini": the CLI runs on GEMINI_API_KEY and
+//     never signs in, so the login is that key being in this agent's environment.
+//   - <agyDir>/login.json, which the run registry may write after a real answer
+//     from `agy acp` ({ loggedIn, authMethod }): a session call that worked, or one
+//     refused with "Authentication required".
+function antigravityLogin({ home = os.homedir(), agyDir = AGY_DIR, env = process.env } = {}) {
+  if (agyLoginLib) return agyLoginLib.loginState({ home, dir: agyDir, env });
+  try {
+    const settings = JSON.parse(fs.readFileSync(path.join(home, '.gemini', 'antigravity-cli', 'settings.json'), 'utf8'));
+    if (settings && settings.modelProvider === 'gemini') return { loggedIn: !!env.GEMINI_API_KEY, authMethod: 'Gemini API key' };
+  } catch {}
+  if (agyDir) {
+    try {
+      const seen = JSON.parse(fs.readFileSync(path.join(agyDir, 'login.json'), 'utf8'));
+      if (seen && typeof seen.loggedIn === 'boolean') return { loggedIn: seen.loggedIn, authMethod: typeof seen.authMethod === 'string' ? seen.authMethod : null };
+    } catch {}
+  }
+  return { loggedIn: null };
 }
 
 // The other full CLI start on this path, and the one runVersion's memo does not
@@ -844,10 +979,12 @@ async function codexLogin() {
   }
 }
 
-async function cliStatus() {
+async function cliStatus({ off = [] } = {}) {
   await findEngines(true);
   const engines = await Promise.all(
-    ['claude', 'codex', 'grok'].map(async (engine) => {
+    ['claude', 'codex', 'grok', 'antigravity'].map(async (engine) => {
+      // Switched off on this machine (features/01 phase 5): nothing is run for it.
+      if (off.includes(engine)) return { engine, disabled: true };
       const exe = ENGINES[engine];
       const present = installed(exe);
       // All three in ONE Promise.all, catalog included. The catalog used to be
@@ -857,7 +994,7 @@ async function cliStatus() {
       // three to decide another, so the sequence bought nothing.
       const [version, auth, catalog] = await Promise.all([
         present ? runVersion(exe) : Promise.resolve(null),
-        engine === 'claude' ? claudeLogin() : engine === 'codex' ? codexLogin() : Promise.resolve(grokLogin()),
+        engine === 'claude' ? claudeLogin() : engine === 'codex' ? codexLogin() : Promise.resolve(engine === 'antigravity' ? antigravityLogin() : grokLogin()),
         // Claude's catalog is the one the browser fetches through this agent, so the
         // status page answers "why is my model picker empty?" without a second trip.
         engine === 'claude' && present
@@ -877,7 +1014,7 @@ async function cliStatus() {
       // `1.0.1` and has no `agent stdio`, so no Grok chat can start on it. It
       // reads as not installed, with the reason, so the fix offered is the
       // install that replaces it.
-      if (engine === 'grok' && present && version && !/^grok\s+v?\d/i.test(version)) {
+      if (engine === 'grok' && present && version && !OFFICIAL_GROK_VERSION.test(version)) {
         row.installed = false;
         row.otherCli = '@vibe-kit/grok-cli';
       }
@@ -892,6 +1029,11 @@ async function cliStatus() {
       }
       if (engine === 'codex' && present && codexAccountsLib && codexAccountsLib.signInSupport) {
         try { row.signIn = codexAccountsLib.signInSupport(); } catch { /* same */ }
+      }
+      // Its presence is also what tells the dashboard this agent can run the sign-in
+      // at all: an older agent sends none and keeps the "run agy" line.
+      if (engine === 'antigravity' && present && agyLoginLib) {
+        try { row.signIn = agyLoginLib.signInSupport(); } catch { /* same */ }
       }
       if (catalog) row.models = catalog;
       return row;
@@ -966,10 +1108,14 @@ function addUsage(a, b) {
 // usage was summed) lives only in the cursor's state, and a running total
 // handed out without its seed is a total the next delta can double-count.
 // Grok keeps none of these on its transcript (its cwd is in summary.json, its
-// usage is per turn), so it costs no pass at all.
+// usage is per turn), so it costs no pass at all. Antigravity's journal has the
+// same shape, but its chat's cost is the sum of its turns' usage, so it is
+// parsed whole once per (size, mtime): a journal is one file per chat, and
+// small next to a Claude transcript.
 async function totalsFor(engine, filePath, size, mtimeMs) {
   const none = { cumulativeUsage: null, prLink: null, cwd: null, usageId: null };
   if (!transcriptLib || engine === 'grok') return none;
+  if (engine === 'antigravity' && !transcriptLib.parseAntigravityUpdatesText) return none;
   const hit = totalsMemo.get(filePath);
   if (hit && hit.size === size && hit.mtimeMs === mtimeMs) {
     totalsMemo.delete(filePath); totalsMemo.set(filePath, hit); // LRU touch
@@ -981,6 +1127,10 @@ async function totalsFor(engine, filePath, size, mtimeMs) {
     while (totalsMemo.size > TOTALS_MEMO_MAX) totalsMemo.delete(totalsMemo.keys().next().value);
     return entry.totals;
   };
+  if (engine === 'antigravity') {
+    const parsed = transcriptLib.parseAntigravityUpdatesText((await readRange(filePath, 0, size)).toString('utf8'), 0, null);
+    return remember({ size, mtimeMs, probe: null, totals: { ...none, cumulativeUsage: parsed.cumulativeUsage || null } });
+  }
   let grew = false;
   if (hit && size > hit.size) {
     try { grew = (await fileProbe(filePath, hit.size)) === hit.probe; } catch { grew = false; }
@@ -1158,6 +1308,11 @@ function makeCapabilities(send, opts = {}) {
   const { REAL_ROOTS, rootOf, confined, dirs, ROOTS, inSessionTree } = opts.roots ? makeConfinement(opts.roots) : DEFAULT_CONFINEMENT;
   const CLAUDE_DIR = dirs.claudeDir;
   const GROK_DIR = dirs.grokDir;
+  const AGY_DIR = dirs.agyDir; // null for a fixture that named no Antigravity root
+  // The journal root is Termdeck's own folder, so it exists from the start. The
+  // master's watch on a path that is not there yet is refused and only retried on
+  // a backoff of minutes, which left a first chat's sidebar row untitled and stale.
+  if (AGY_DIR) { try { fs.mkdirSync(path.join(AGY_DIR, 'sessions'), { recursive: true }); } catch {} }
 
   // The three libraries this instance drives, injected on the same terms as
   // `roots` above: the default is the module's own binding, so the agent behaves
@@ -1237,9 +1392,86 @@ function makeCapabilities(send, opts = {}) {
     : opts.roots ? makeSessionIndex(confined, null, codexThreadsOf(runs, () => engineExes.codex, () => process.env)) : defaultSessionIndex();
 
   const watchers = new Map(); // watchId -> chokidar watcher
+  const watchPaths = new Map(); // watchId -> the path it watches, so an engine switched off can drop its own
   const watchBatches = new Map(); // watchId -> { paths: Set, timer } - the fs-event coalescer (feature 73)
   const engineSubs = new Map(); // engineEvents id -> unsubscribe, for this connection only
   const codexWatches = new Map(); // codexWatch id -> unsubscribe, for this connection only
+
+  // ---------------------------------------------------------------------------
+  // Engines switched off on this machine (features/01 phase 5)
+  // ---------------------------------------------------------------------------
+  // The master names them on its welcome and again on an `engines` frame when the
+  // owner flips one (relay.js). For an engine that is off this agent watches
+  // nothing under its root, starts no process for it (the shared `codex
+  // app-server` and `grok agent stdio`, an `agy acp`) and asks it no status or
+  // limit question. The master already leaves the engine out of its index and
+  // its lists, which is what holds for an agent older than this; the refusals
+  // here are what make "off costs nothing" true on the machine itself.
+  const offEngines = new Set();
+  const ROOT_ENGINES = ['claude', 'codex', 'grok', 'antigravity']; // ROOTS by position
+  const engineOfPath = (p) => {
+    if (typeof p !== 'string' || !p) return null;
+    const rp = path.resolve(p);
+    for (let i = 0; i < ROOTS.length; i++) {
+      for (const r of [REAL_ROOTS[i], ROOTS[i] && path.resolve(ROOTS[i])]) {
+        if (r && (rp === r || rp.startsWith(r + path.sep))) return ROOT_ENGINES[i];
+      }
+    }
+    return null;
+  };
+  const switchedOff = (engine) => fail(`${engine} is switched off on this machine. Turn it on in Termdeck, Settings, Machines & accounts`, 'ENGINE_OFF');
+  // Thrown before a handler runs, so the refusal rides the op's own reply.
+  function engineGate(m) {
+    if (!offEngines.size) return;
+    const off = (e) => { if (offEngines.has(e)) throw switchedOff(e); };
+    if (m.t === 'watch' || m.t === 'indexScan') { const e = engineOfPath(m.path); if (e) off(e); return; }
+    if (m.t === 'engineRun' && (m.op === 'start' || m.op === 'rpc')) return off(m.engine);
+    // A turn of a switched-off engine takes no answer, steer or follow-up: an
+    // Allow that raced the switch must not run its tool. Stop and interrupt
+    // still pass, they are how it ends.
+    if (m.t === 'engineRun' && (m.op === 'answer' || m.op === 'steer' || m.op === 'submit') && runs && typeof runs.list === 'function') {
+      const run = runs.list().find((r) => r.runId === String(m.runId));
+      if (run) return off(run.engine);
+    }
+    if (m.t === 'codex' || m.t === 'codexWatch' || m.t === 'codexAccounts') return off('codex');
+    if (m.t === 'accounts' || m.t === 'contextUsage') return off('claude');
+    if (m.t === 'models') return off(m.engine || 'claude');
+  }
+  function setDisabledEngines(list) {
+    const next = new Set((Array.isArray(list) ? list : []).filter((e) => ROOT_ENGINES.includes(e)));
+    if (next.size >= ROOT_ENGINES.length) return [...offEngines]; // never all four: ignore a list that says so
+    const added = [...next].filter((e) => !offEngines.has(e));
+    offEngines.clear();
+    for (const e of next) offEngines.add(e);
+    for (const engine of added) {
+      for (const [id, p] of watchPaths) {
+        if (engineOfPath(p) !== engine) continue;
+        const w = watchers.get(id);
+        if (w) { try { w.close(); } catch {} watchers.delete(id); }
+        const b = watchBatches.get(id);
+        if (b) { if (b.timer) clearTimeout(b.timer); watchBatches.delete(id); }
+        watchPaths.delete(id);
+      }
+      if (engine === 'codex') {
+        for (const unsub of codexWatches.values()) { try { unsub(); } catch {} }
+        codexWatches.clear();
+      }
+      // The shared child goes now (a running turn on it ends with it); nothing
+      // starts another while the engine stays off.
+      if (engine !== 'claude' && runs && typeof runs.recycle === 'function') {
+        try { Promise.resolve(runs.recycle(engine)).catch(() => {}); } catch {}
+      }
+      // Claude has no shared child: each chat is its own CLI. Every one of them
+      // stops (the turn, its pending approvals and the CLI), as a Stop would.
+      if (engine === 'claude' && runs && typeof runs.list === 'function' && typeof runs.stop === 'function') {
+        for (const r of runs.list()) {
+          if (r.engine === 'claude' && !r.exited) { try { runs.stop(r.runId); } catch {} }
+        }
+      }
+    }
+    if (added.length) try { require('./log').info(`Termdeck switched off ${added.join(', ')} on this machine: nothing is started or watched for ${added.length > 1 ? 'them' : 'it'}.`); } catch { /* the log is a nicety */ }
+    return [...offEngines];
+  }
 
   // ---------------------------------------------------------------------------
   // Converted ops
@@ -1352,6 +1584,10 @@ function makeCapabilities(send, opts = {}) {
   //                                    `cap`, until `preview` messages parse
   //                                    from it. The master used to escalate
   //                                    itself, one tunnel round trip per rung.
+  //                                    With `anchor` (a message count), also
+  //                                    until the window starts where a turn
+  //                                    does (transcript.js tailAnchored), and
+  //                                    the reply says which in `anchored`.
   //   totals                           one whole-file META pass, memoised by
   //                                    (path, size, mtimeMs): cumulativeUsage,
   //                                    prLink, cwd and the usage seed, which a
@@ -1362,11 +1598,14 @@ function makeCapabilities(send, opts = {}) {
   // and answers `cutOffset` (the byte `data` starts at), `totals`, `lastTurnId`.
   const tailEngineOf = (m) => {
     const e = (m.fillTo && m.fillTo.engine) || m.engine;
-    return e === 'codex' || e === 'grok' ? e : 'claude';
+    return e === 'codex' || e === 'grok' || e === 'antigravity' ? e : 'claude';
   };
   const parseTailText = (engine, text) => {
     if (engine === 'codex') return transcriptLib.parseRolloutText(text, 0, null);
     if (engine === 'grok') return transcriptLib.parseGrokUpdatesText(text, 0, null);
+    // Antigravity's journal has Grok's envelope. Its own reader when the parser has
+    // one (it names tools differently), Grok's on an install that predates it.
+    if (engine === 'antigravity') return (transcriptLib.parseAntigravityUpdatesText || transcriptLib.parseGrokUpdatesText)(text, 0, null);
     return transcriptLib.parseTranscriptText(text, 0);
   };
   // The turn in effect at `cutOffset`: the last task_started (codex) or the
@@ -1383,7 +1622,7 @@ function makeCapabilities(send, opts = {}) {
       });
       return hit ? hit.id : null;
     }
-    if (engine === 'grok') {
+    if (engine === 'grok' || engine === 'antigravity') {
       const hit = await tailReadLib.scanBackLines(filePath, cutOffset, (line) => {
         if (line.indexOf('promptId') < 0 && line.indexOf('prompt_id') < 0) return null;
         let rec; try { rec = JSON.parse(line); } catch { return null; }
@@ -1423,26 +1662,58 @@ function makeCapabilities(send, opts = {}) {
     const fill = m.fillTo && typeof m.fillTo === 'object' && transcriptLib ? m.fillTo : null;
     const strip = stripperFor(m);
     let tail;
+    let anchor = 0;
+    let anchored = null; // what the last rung judged; null when nobody asked
     if (fill) {
       const preview = Math.max(0, Math.min(100, Math.floor(fill.preview) || 0));
       const cap = Math.max(maxBytes, Math.min(8 * 1024 * 1024, fill.cap || tailReadLib.TAIL_BYTES_MAX));
+      anchor = transcriptLib.tailAnchored ? Math.max(0, Math.min(100, Math.floor(fill.anchor) || 0)) : 0;
       // The ladder starts under the master's budget on purpose: 64 KiB fills
       // most chats, and the budget it named is the rung an older agent would
       // have read in one go.
       const windows = [Math.min(tailReadLib.FILL_WINDOWS[0], maxBytes), maxBytes, ...tailReadLib.FILL_WINDOWS, ...(strip ? STRIP_WINDOWS : [])];
+      // What each rung read, before the pictures came out of it, and the file
+      // byte the first rung that held `preview` messages started at: the tail
+      // this would have answered with had nobody asked for an anchor.
+      let raw = null;
+      let countedAt = null;
       tail = await tailReadLib.readTailFilled(m.path, {
         windows,
         cap,
         headBytes,
-        transform: strip,
-        rawCap: STRIP_WINDOWS[STRIP_WINDOWS.length - 1],
+        transform: (t) => { raw = t; return strip ? strip(t) : t; },
+        rawCap: strip ? STRIP_WINDOWS[STRIP_WINDOWS.length - 1] : cap,
         filled: (t) => {
+          anchored = null;
           if (!(preview > 0)) return true;
-          let count = 0;
-          try { count = parseTailText(engine, t.buf.toString('utf8')).messages.length; } catch { return true; }
-          return !tailReadLib.tailUnderfilled({ messageCount: count, preview, whole: t.whole });
+          let msgs;
+          try { msgs = parseTailText(engine, t.buf.toString('utf8')).messages; } catch { return true; }
+          if (tailReadLib.tailUnderfilled({ messageCount: msgs.length, preview, whole: t.whole })) return false;
+          if (!anchor) return true;
+          if (countedAt == null) countedAt = t.cutOffset || 0;
+          anchored = t.whole || transcriptLib.tailAnchored(msgs, preview, anchor);
+          return anchored;
         },
       });
+      // A whole file never reaches `filled`, and is anchored by being whole.
+      if (anchor && tail.whole) anchored = true;
+      // The widening was a read of this disk; the reply crosses the tunnel. So
+      // an anchored tail goes back cut to what the anchor needed: the window
+      // previewWindow will take from it (its prompt and the checkpoint above
+      // it), and never less than the tail that filled by count. Measured on
+      // the chat this was found on: 59 KB by count, the whole 305 KB file
+      // widened, and the window is four messages above the first.
+      if (anchor && anchored && countedAt != null && tailReadLib.trimTail && raw && countedAt > (raw.cutOffset || 0)) {
+        let want = 0;
+        try { want = transcriptLib.previewWindow(parseTailText(engine, tail.buf.toString('utf8')).messages, preview, anchor).messages.length; } catch { want = 0; }
+        const cut = want > 0 ? tailReadLib.trimTail(raw, {
+          floorOffset: countedAt,
+          headBytes,
+          transform: strip,
+          enough: (b) => parseTailText(engine, b.toString('utf8')).messages.length >= want,
+        }) : null;
+        if (cut) tail = cut;
+      }
     } else {
       tail = await tailReadLib.readTail(m.path, maxBytes, { headBytes });
       if (strip) tail = strip(tail);
@@ -1457,6 +1728,7 @@ function makeCapabilities(send, opts = {}) {
       mtimeMs: tail.mtimeMs,
     };
     if (tail.strips) out.strips = stripsOut(tail);
+    if (anchor) out.anchored = anchored === true;
     if (m.totals && transcriptLib) out.totals = await totalsFor(engine, m.path, tail.size, tail.mtimeMs);
     if (m.turnHint && transcriptLib && engine !== 'claude') {
       out.lastTurnId = tail.whole ? null : await lastTurnIdBefore(engine, m.path, out.cutOffset);
@@ -1802,7 +2074,7 @@ function makeCapabilities(send, opts = {}) {
     const head = await indexHeadLib.readIndexHead({ path: rp, engine, zst: rp.endsWith('.zst'), sizeBytes }, headIo());
     return head && head.cwd ? head.cwd : null;
   };
-  const engineOf = (m) => (m.engine === 'codex' || m.engine === 'grok' ? m.engine : 'claude');
+  const engineOf = (m) => (m.engine === 'codex' || m.engine === 'grok' || m.engine === 'antigravity' ? m.engine : 'claude');
 
   // What this chat can type after a slash, and what each one does. Drawn on
   // the same terms with one difference: a chat with NO cwd is not an error. The
@@ -1836,10 +2108,24 @@ function makeCapabilities(send, opts = {}) {
         claudeDir: REAL_ROOTS[0],
         codexHome: REAL_ROOTS[1],
         grokDir: GROK_DIR,
+        home: os.homedir(),
         ...(codexNativeRpc ? { codexRpc: codexNativeRpc } : {}),
+        ...(engine === 'antigravity' ? { agyCommands: agyAnnouncedCommands() } : {}),
       }),
     };
   }, { onError: (e) => ({ error: denied(e) ? 'Permission denied' : (e.message || e.code), code: denied(e) ? 'DENIED' : (e.code || 'CATALOG_FAILED') }) });
+
+  // The commands agy last announced, kept by engine-runs.js in models.json beside
+  // the chats. Null before any Antigravity chat has opened on this machine.
+  function agyAnnouncedCommands() {
+    if (!AGY_DIR) return null;
+    try {
+      const cat = JSON.parse(fs.readFileSync(path.join(AGY_DIR, 'models.json'), 'utf8'));
+      return cat && Array.isArray(cat.commands) ? cat.commands : null;
+    } catch {
+      return null;
+    }
+  }
 
   // Read-only browsing of a chat's PROJECT folder. The master names a TRANSCRIPT and
   // a RELATIVE path, and nothing else.
@@ -2097,6 +2383,17 @@ function makeCapabilities(send, opts = {}) {
     if (!(await confined(m.path))) throw fail('path not permitted');
     const rp = await fsp.realpath(m.path);
     if (typeof m.sessionId !== 'string' || !RECORD_UUID_RE.test(m.sessionId)) throw fail('bad sessionId');
+    // An Antigravity journal: its restore points are git trees the agent took
+    // before each turn (lib/agy-checkpoints.js), named by the journal itself. The
+    // repo and the tree come out of the journal, never the request.
+    if (AGY_DIR && rp.startsWith(path.join(AGY_DIR, 'sessions') + path.sep) && path.basename(rp) === 'updates.jsonl') {
+      if (!agyCheckpointsLib) throw fail('agent is out of date (agy-checkpoints module missing). Update the agent', 'AGENT_OUTDATED');
+      const id = (Array.isArray(m.messageIds) ? m.messageIds : []).find((x) => typeof x === 'string' && RECORD_UUID_RE.test(x));
+      if (!id) throw fail('messageIds required');
+      const data = await agyCheckpointsLib.restore(await fsp.readFile(rp, 'utf8'), id, { dryRun: !!m.dryRun });
+      if (data && data.error) throw fail(data.error, null, { status: 404 });
+      return { data };
+    }
     // The ids index the backup blobs under file-history/<sessionId>/, so a junk one
     // can only fail to resolve, but they are validated anyway, on both sides.
     const ids = (Array.isArray(m.messageIds) ? m.messageIds : []).filter((x) => typeof x === 'string' && RECORD_UUID_RE.test(x));
@@ -2213,6 +2510,129 @@ function makeCapabilities(send, opts = {}) {
     }
     await fsp.appendFile(rp, `${lead}${JSON.stringify(record)}\n`, 'utf8');
     return { written: true, text, uuid: record.uuid };
+  });
+
+  // What fills an idle chat's context window. The CLI answers get_context_usage
+  // from the transcript without a model call, so a CLI is started on a fork that
+  // writes nothing, asked, and stopped. No message is ever sent to it. As with
+  // `recap`, the master names a confined transcript and its session; cwd, model
+  // and argv are read or fixed here. Hooks are off: opening a panel is not a
+  // session start. MCP servers are given a moment to connect, because what they
+  // cost is half of what the panel is for.
+  const CONTEXT_TIMEOUT_MS = 18_000;
+  const CONTEXT_MCP_WAIT_MS = 6_000;
+  const CONTEXT_MAX = 2; // CLIs at once, on the customer's box
+  let contextRunning = 0;
+  const runContextCli = ({ sessionId, cwd, env, model, autoCompact }) => new Promise((resolve) => {
+    const { spawn } = require('child_process');
+    const exe = engineExes.claude;
+    const args = [
+      '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
+      '--resume', sessionId, '--fork-session', '--no-session-persistence',
+      '--settings', JSON.stringify({ disableAllHooks: true }),
+    ];
+    if (model) args.push('--model', model);
+    if (autoCompact != null) args.push('--autocompact', String(autoCompact));
+    let child;
+    try {
+      const viaCmd = /\.(cmd|bat)$/i.test(exe) ? cmdShimSpawn(exe, args) : null;
+      child = viaCmd
+        ? spawn(viaCmd.file, viaCmd.args, { cwd, env, windowsVerbatimArguments: viaCmd.verbatim })
+        : spawn(exe, args, { cwd, env, detached: process.platform !== 'win32' });
+    } catch (e) { resolve({ error: e.message }); return; }
+    let settled = false;
+    let buf = '';
+    let seq = 0;
+    const waiting = new Map(); // request id -> (response | null)
+    const finish = (out) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(deadline);
+      for (const cb of waiting.values()) cb(null);
+      resolve(out);
+      // Its stdin closing is how the CLI ends by itself, MCP servers included.
+      try { child.stdin.end(); } catch {}
+      const t = setTimeout(() => { if (child.exitCode == null && child.signalCode == null) killTree(child, 'SIGKILL'); }, 3000);
+      if (t.unref) t.unref();
+      child.once('exit', () => clearTimeout(t));
+    };
+    const deadline = setTimeout(() => finish({ error: 'the CLI did not answer in time' }), CONTEXT_TIMEOUT_MS);
+    const ask = (request) => new Promise((done) => {
+      if (settled) { done(null); return; }
+      const id = `ctx${seq += 1}`;
+      waiting.set(id, done);
+      child.stdin.write(`${JSON.stringify({ type: 'control_request', request_id: id, request })}\n`);
+    });
+    child.stdin.on('error', () => {});
+    child.stderr.on('data', () => {});
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (d) => {
+      buf += d;
+      let nl;
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, nl);
+        buf = buf.slice(nl + 1);
+        let m; try { m = JSON.parse(line); } catch { continue; }
+        const r = m && m.type === 'control_response' && m.response;
+        const cb = r && waiting.get(r.request_id);
+        if (!cb) continue;
+        waiting.delete(r.request_id);
+        cb(r.subtype === 'success' ? r.response || {} : null);
+      }
+    });
+    child.on('error', (e) => finish({ error: e.message }));
+    child.on('exit', (code) => finish({ error: `claude exited with code ${code}` }));
+    void (async () => {
+      await ask({ subtype: 'initialize' });
+      const until = Date.now() + CONTEXT_MCP_WAIT_MS;
+      while (!settled && Date.now() < until) {
+        const s = await ask({ subtype: 'mcp_status' });
+        if (!s || !Array.isArray(s.mcpServers) || !s.mcpServers.some((x) => x && x.status === 'pending')) break;
+        await new Promise((r) => { setTimeout(r, 300); });
+      }
+      const data = await ask({ subtype: 'get_context_usage' });
+      finish(data && data.totalTokens != null ? { data } : { error: 'this Claude Code does not report its context' });
+    })();
+  });
+  // The model's full spelling: an assistant record drops the `[1m]` that decides the
+  // window, the CLI's own `model` attachment keeps it.
+  const contextModel = (records, last) => {
+    for (let i = records.length - 1; i >= 0; i -= 1) {
+      const a = records[i] && records[i].type === 'attachment' && !records[i].isSidechain && records[i].attachment;
+      const id = a && a.type === 'model' && a.identity && a.identity.modelId;
+      if (typeof id === 'string' && id) return !last || id.replace(/\[1m\]$/i, '') === last ? id : last;
+    }
+    return last;
+  };
+  defineOp('contextUsage', async (m) => {
+    const recapLib = require('./recap-due');
+    if (!engineExes.claude) throw fail('engine not permitted: claude', 'BAD_ENGINE');
+    if (typeof m.sessionId !== 'string' || !RECORD_UUID_RE.test(m.sessionId)) throw fail('bad sessionId');
+    if (!(await confined(m.path))) throw fail('path not permitted');
+    const rp = await fsp.realpath(m.path);
+    if (!inSessionTree(rp) || !/\.jsonl$/i.test(rp) || path.basename(rp, '.jsonl') !== m.sessionId) throw fail('path not permitted');
+    if (contextRunning >= CONTEXT_MAX) throw fail('already reading other chats', 'CONTEXT_FAILED');
+    contextRunning += 1;
+    try {
+      const { records } = await readRecapTail(rp);
+      const last = recapLib.lastMessage(records);
+      let cwdOk = false;
+      try { cwdOk = !!last && (await fsp.stat(last.cwd)).isDirectory(); } catch {}
+      if (!cwdOk) throw fail('the chat\'s folder is gone', 'CONTEXT_FAILED');
+      let model = contextModel(records, recapLib.lastModel(records));
+      if (model && (model.startsWith('-') || !/^[\w.:\[\]/@-]{1,120}$/.test(model))) model = null;
+      let autoCompact = null;
+      try {
+        const entry = (await sessionSettingsLib.readSettings(REAL_ROOTS[0]))[m.sessionId];
+        const flags = sessionSettingsLib.runOptionFlags(entry && entry.runOptions);
+        const at = flags.indexOf('--autocompact');
+        if (at >= 0) autoCompact = flags[at + 1];
+      } catch {}
+      const got = await (opts.runContext || runContextCli)({ sessionId: m.sessionId, cwd: last.cwd, env: engineEnv('claude'), model, autoCompact });
+      if (got.error) throw fail(`context read failed: ${got.error}`, 'CONTEXT_FAILED');
+      const { gridRows, ...data } = got.data; // the CLI's own drawing of it, and the biggest field
+      return { data };
+    } finally { contextRunning -= 1; }
   });
 
   // The agent's own log, tailed back to its owner's dashboard. Deliberately NOT
@@ -2359,7 +2779,7 @@ function makeCapabilities(send, opts = {}) {
   // copy of those regexes is what stops the two from drifting.
   defineOp('indexScan', async (m) => {
     if (!(await confined(m.path))) throw fail('path not permitted');
-    const kind = m.kind === 'codex' || m.kind === 'grok' ? m.kind : 'claude';
+    const kind = m.kind === 'codex' || m.kind === 'grok' || m.kind === 'antigravity' ? m.kind : 'claude';
     const root = path.resolve(m.path);
     const ents = await fsp.readdir(m.path, { recursive: true, withFileTypes: true });
     const files = [];
@@ -2385,7 +2805,9 @@ function makeCapabilities(send, opts = {}) {
   // is confined inside the module, per root, exactly like indexScan.
   defineOp('indexSync', async (m) => {
     if (!sessionIndex) throw fail('agent is out of date (session-index module missing). Update the agent', 'AGENT_OUTDATED');
-    return sessionIndex.sync({ roots: m.roots, since: m.since, epoch: m.epoch, max: m.max, codexIndex: m.codexIndex });
+    // A switched-off engine's root is never walked, whoever names it.
+    const roots = Array.isArray(m.roots) && offEngines.size ? m.roots.filter((r) => !(r && offEngines.has(r.kind))) : m.roots;
+    return sessionIndex.sync({ roots, since: m.since, epoch: m.epoch, max: m.max, codexIndex: offEngines.has('codex') ? null : m.codexIndex });
   });
 
   // Parse the index's head/tail metadata HERE, where the disk is, and send back
@@ -2418,6 +2840,16 @@ function makeCapabilities(send, opts = {}) {
       // anything about the others, and must never be read. A refused or
       // unreadable row is a null in place.
       if (!row || typeof row.path !== 'string' || !(await confined(row.path))) return null;
+      if (offEngines.size && offEngines.has(engineOfPath(row.path))) return null;
+      // A rewound Codex thread names its earlier rollouts, and each is a path
+      // this op will read: confined one by one like the row, a refused one dropped.
+      if (row.bases !== undefined) {
+        const bases = [];
+        for (const p of Array.isArray(row.bases) ? row.bases.slice(0, 32) : []) {
+          if (typeof p === 'string' && await confined(p)) bases.push(p);
+        }
+        row = { ...row, bases };
+      }
       try { return await indexHeadLib.readIndexHead(row, io); } catch { return null; }
     });
     return { heads };
@@ -2485,7 +2917,8 @@ function makeCapabilities(send, opts = {}) {
       opts.roots && opts.roots.claudeDir ? opts.roots.claudeDir : CLAUDE_DIR,
       opts.roots && opts.roots.codexHome ? opts.roots.codexHome : CODEX_HOME,
       opts.roots && opts.roots.grokDir ? opts.roots.grokDir : GROK_DIR,
-      ...[home, os.homedir()].flatMap((h) => ['.claude', '.codex', '.grok'].map((d) => path.join(h, d))),
+      ...(AGY_DIR ? [AGY_DIR] : []),
+      ...[home, os.homedir()].flatMap((h) => ['.claude', '.codex', '.grok', '.gemini'].map((d) => path.join(h, d))),
     ];
     for (const e of engineHomes) {
       const n = norm(resolved(e));
@@ -2496,6 +2929,10 @@ function makeCapabilities(send, opts = {}) {
   defineOp('extensions', async (m) => {
     if (!extensionsLib) throw fail('agent is out of date (extensions module missing). Update the agent', 'AGENT_OUTDATED');
     const payload = m.payload && typeof m.payload === 'object' ? m.payload : {};
+    // Said plainly, not answered with Claude's: the old whitelist below turns any
+    // engine it does not know into 'claude', which would show an Antigravity chat
+    // Claude's servers and let a switch there edit Claude's files.
+    if (payload.engine === 'antigravity') throw fail('antigravity extensions are not supported yet', 'NOT_SUPPORTED');
     const engine = payload.engine === 'codex' || payload.engine === 'grok' ? payload.engine : 'claude';
     const ctx = {
       claudeDir: opts.roots && opts.roots.claudeDir ? opts.roots.claudeDir : CLAUDE_DIR,
@@ -2538,7 +2975,15 @@ function makeCapabilities(send, opts = {}) {
   // callback that was handed a path when the watch was asked for, and telling it
   // only that "a path" was refused makes it guess which.
   defineOp('watch', async (m) => {
-    if (!(await confined(m.path))) throw fail('path not permitted', null, { path: m.path });
+    if (!(await confined(m.path))) {
+      // Inside a root whose folder is not there yet (no Codex or Grok installed) is not a
+      // refusal of the path. Same answer, no watch; only the reason differs. Every symlink
+      // case still resolves through `confined` above, and nothing here grants a read.
+      const missing = typeof m.path === 'string' && rootOf(path.resolve(m.path))
+        && await fsp.realpath(path.dirname(path.resolve(m.path))).then(() => false, (e) => e.code === 'ENOENT');
+      if (missing) throw fail('folder not present', 'ENOENT', { path: m.path });
+      throw fail('path not permitted', null, { path: m.path });
+    }
     if (!chokidarLib) throw fail('watch unavailable', null, { path: m.path });
     const w = chokidarLib.watch(m.path, { ignoreInitial: true, followSymlinks: false });
     // Report WHICH file changed (chokidar's per-file path) - a directory watch is
@@ -2584,7 +3029,10 @@ function makeCapabilities(send, opts = {}) {
       batch.paths.delete(fp);
       send({ t: 'fsEvent', id: m.id, path: fp, size: 0, unlink: true });
     });
+    // Armed, said out loud: silence used to mean that, and so did a busy machine.
+    w.on('ready', () => { if (watchers.get(m.id) === w) send({ t: 'fsEvent', id: m.id, path: m.path, size: 0, ready: true }); });
     watchers.set(m.id, w);
+    watchPaths.set(m.id, m.path);
   });
 
   // Cancels a watch by the id `watch` minted. Answers nothing at all: the master
@@ -2595,6 +3043,7 @@ function makeCapabilities(send, opts = {}) {
   defineOp('unwatch', async (m) => {
     const w = watchers.get(m.id);
     if (w) { w.close(); watchers.delete(m.id); }
+    watchPaths.delete(m.id);
     const b = watchBatches.get(m.id);
     if (b) { if (b.timer) clearTimeout(b.timer); watchBatches.delete(m.id); }
   });
@@ -2657,7 +3106,8 @@ function makeCapabilities(send, opts = {}) {
   // rather than `async (m)` for the same reason usageBehaviour and machineConfig
   // are, which is that "the master cannot parameterise this" should be a fact about
   // the signature instead of a rule someone has to keep.
-  defineOp('limits', async () => ({ data: await limitsMod().getLimits() }), justMessage);
+  // A switched-off engine is not asked (its answer is null).
+  defineOp('limits', async () => ({ data: await limitsMod().getLimits({ off: [...offEngines] }) }), justMessage);
 
   // Claude model catalog, computed on THIS box for the same reason as limits:
   // subscription credentials stay local to the agent machine.
@@ -2676,7 +3126,9 @@ function makeCapabilities(send, opts = {}) {
 
   // Read-only health of the three CLIs on this box. No args: there is nothing to
   // parameterise and nothing to get wrong.
-  defineOp('cliStatus', async () => ({ data: await cliStatusFn() }), justMessage);
+  // A switched-off engine's row is { engine, disabled: true }: no version, no
+  // sign-in check, no catalog call.
+  defineOp('cliStatus', async () => ({ data: await cliStatusFn({ off: [...offEngines] }) }), justMessage);
 
   // Install a missing engine's CLI (agent/engine-install.js). The master names
   // the engine; the package is the agent's own table, never the caller's.
@@ -2752,7 +3204,28 @@ function makeCapabilities(send, opts = {}) {
       }
       projects = list;
     }
-    return { data: await usageMod().getUsage({ from, to, tzOffset, projects }) };
+    // Hour resolution: the same rules lib/usage-query.js's parseUsageQuery applies
+    // on the master, duplicated here for the reason from/to/tzOffset are. Absent or
+    // 'day' passes NOTHING more to the lib, so a day scan is called exactly as it
+    // was. An instant needs its zone written out: a bare one would be read in THIS
+    // machine's zone, not the browser's.
+    const resolution = args.resolution === undefined || args.resolution === null ? 'day' : args.resolution;
+    if (resolution !== 'day' && resolution !== 'hour') throw new Error(`bad resolution: ${JSON.stringify(args.resolution)}`);
+    const hour = {};
+    if (resolution === 'hour') {
+      const INSTANT_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:\d{2})$/;
+      const instant = (v) => (typeof v === 'string' && INSTANT_RE.test(v) ? Date.parse(v) : NaN);
+      const sinceMs = instant(args.sinceTime);
+      const untilMs = instant(args.untilTime);
+      if (!Number.isFinite(sinceMs)) throw new Error(`bad sinceTime: ${JSON.stringify(args.sinceTime)}`);
+      if (!Number.isFinite(untilMs)) throw new Error(`bad untilTime: ${JSON.stringify(args.untilTime)}`);
+      if (untilMs <= sinceMs) throw new Error('untilTime must be after sinceTime');
+      if (untilMs - sinceMs > 48 * 3600000) throw new Error(`hour range too large: ${Math.ceil((untilMs - sinceMs) / 3600000)} hours`);
+      hour.resolution = 'hour';
+      hour.sinceTime = new Date(sinceMs).toISOString();
+      hour.untilTime = new Date(untilMs).toISOString();
+    }
+    return { data: await usageMod().getUsage({ from, to, tzOffset, projects, ...hour, ...(AGY_DIR ? { agyRoot: path.join(AGY_DIR, 'sessions') } : {}) }) };
   }, justMessage);
 
   // ---- family 9: the three op ladders ----------------------------------------
@@ -2803,6 +3276,13 @@ function makeCapabilities(send, opts = {}) {
     // Every checkout of this repo, so a new chat can be started in one. Read only,
     // and it names no path the master did not already send.
     if (m.op === 'worktrees') return { data: await diff.listWorktrees(cwd) };
+    // A new worktree for an Antigravity chat (machine-host.startNew): the one git
+    // WRITE here, and only ever <repo>/.claude/worktrees/<name> on a new branch,
+    // the shape Claude Code's --worktree makes. The name is checked again in diff.js.
+    if (m.op === 'worktreeAdd') {
+      if (!realCwd) throw fail('folder not found', 'BAD_CWD');
+      return { data: await diff.addWorktree(realCwd, typeof payload.name === 'string' ? payload.name : null) };
+    }
     throw noBranch('git', m.op);
     // `code` spelled null rather than omitted, as the hand-written catch did: git
     // shells out, so some of these failures carry an errno and some do not, and a
@@ -2886,6 +3366,30 @@ function makeCapabilities(send, opts = {}) {
     throw noBranch('codexAccounts', m.op);
   }, justMessage);
 
+  // Sign in to Antigravity from the dashboard: `agy acp --login` on this box, its
+  // link shown in the browser, the pasted code written to its stdin
+  // (lib/antigravity-login.js). One login per machine, so no list ops. Its own
+  // frame for the same reason as codexAccounts: an agent without it must say so
+  // for Antigravity without touching the other engines' sign-in.
+  defineOp('antigravityLogin', async (m) => {
+    if (!agyLoginLib) throw fail('agent is out of date (antigravity sign-in missing). Update the agent', 'AGENT_OUTDATED');
+    const payload = m.payload && typeof m.payload === 'object' ? m.payload : {};
+    if (m.op === 'login') {
+      // A new login is only read by a fresh agy child, and the last chat's verdict
+      // ("not signed in") must not outlive it.
+      agyLoginLib.setHooks({ onSignedIn: () => {
+        try { require('./limits').invalidateAntigravityCache(); } catch {}
+        if (runs && typeof runs.recycle === 'function') { try { Promise.resolve(runs.recycle('antigravity')).catch(() => {}); } catch {} }
+      } });
+      agyLoginLib.startLogin();
+      return { data: { started: true } };
+    }
+    if (m.op === 'loginStatus') return { data: agyLoginLib.loginStatus() };
+    if (m.op === 'loginCode') return { data: agyLoginLib.submitLoginCode(String(payload.code || '')) };
+    if (m.op === 'loginCancel') return { data: { cancelled: agyLoginLib.cancelLogin() } };
+    throw noBranch('antigravityLogin', m.op);
+  }, justMessage);
+
   // Validate the working folder up front so a bad path fails fast with a clear
   // message, instead of the CLI spawning, failing to chdir, and exiting opaquely.
   // Not a new capability: only the exact cwd we are about to run in is stat'ed. The
@@ -2943,6 +3447,12 @@ function makeCapabilities(send, opts = {}) {
       delete env.GROK_DEPLOYMENT_KEY;
       return env;
     }
+    // Antigravity: the environment as it is. A Gemini key in it is used only when
+    // the owner chose that in agy's own settings (modelProvider), which is their
+    // call. The CLI's self-update renames the binary under a running `agy acp` and
+    // breaks every session started after it, so it is off for our children; the
+    // owner's own `agy` in a terminal still updates.
+    if (engine === 'antigravity') return { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' };
     return process.env;
   }
 
@@ -2956,7 +3466,7 @@ function makeCapabilities(send, opts = {}) {
   defineOp('engineRun', async (m) => {
     try {
       if (m.op === 'start') {
-        if (m.engine !== 'claude' && m.engine !== 'codex' && m.engine !== 'grok') throw fail(`engine runs are not available for ${m.engine}`, 'BAD_ENGINE');
+        if (m.engine !== 'claude' && m.engine !== 'codex' && m.engine !== 'grok' && m.engine !== 'antigravity') throw fail(`engine runs are not available for ${m.engine}`, 'BAD_ENGINE');
         const exe = engineExes[m.engine];
         if (!exe) throw fail(`engine not permitted: ${m.engine}`, 'BAD_ENGINE');
         const cwd = m.cwd && typeof m.cwd === 'string' ? checkCwd(m.cwd, 'BAD_CWD') : null;
@@ -3003,6 +3513,27 @@ function makeCapabilities(send, opts = {}) {
             permissionMode: typeof m.permissionMode === 'string' ? m.permissionMode : null,
           });
         }
+        // Antigravity: a prompt on this chat's own `agy acp`. Same fields as Grok's;
+        // sessionsRoot is where the agent writes the chat's journal, which is the
+        // history the master renders.
+        if (m.engine === 'antigravity') {
+          if (!AGY_DIR) throw fail('Antigravity has no session folder on this machine', 'BAD_ENGINE');
+          return runs.start({
+            runId: typeof m.runId === 'string' ? m.runId : undefined,
+            engine: 'antigravity',
+            exe,
+            env: engineEnv('antigravity'),
+            home: os.homedir(),
+            sessionsRoot: path.join(AGY_DIR, 'sessions'),
+            cwd,
+            content: m.content,
+            sessionId: typeof m.sessionId === 'string' ? m.sessionId : null,
+            model: typeof m.model === 'string' ? m.model : null,
+            effort: typeof m.effort === 'string' ? m.effort : null,
+            modeId: typeof m.modeId === 'string' ? m.modeId : null,
+            permissionMode: typeof m.permissionMode === 'string' ? m.permissionMode : null,
+          });
+        }
         return runs.start({
           runId: typeof m.runId === 'string' ? m.runId : undefined,
           engine: m.engine,
@@ -3039,11 +3570,17 @@ function makeCapabilities(send, opts = {}) {
       if (m.op === 'list') return { runs: runs.list(), servers: runs.servers() };
       if (m.op === 'recycle') return { recycled: await runs.recycle(String(m.engine || '')) };
       // A call to a shared child outside a turn: Codex's model list and rate limits,
-      // Grok's model catalogue (the pseudo-method 'modelState').
+      // Grok's model catalogue (the pseudo-method 'modelState'), Antigravity's
+      // catalogue and its import of chats made outside Termdeck ('syncSessions').
       if (m.op === 'rpc') {
         const exe = engineExes[m.engine];
         if (!exe) throw fail(`engine not permitted: ${m.engine}`, 'BAD_ENGINE');
-        return await runs.rpc({ engine: m.engine, exe, env: engineEnv(m.engine), home: os.homedir(), method: String(m.method || ''), params: m.params, timeoutMs: m.timeoutMs });
+        const spec = { engine: m.engine, exe, env: engineEnv(m.engine), home: os.homedir(), method: String(m.method || ''), params: m.params, timeoutMs: m.timeoutMs };
+        if (m.engine === 'antigravity') {
+          if (!AGY_DIR) throw fail('Antigravity has no session folder on this machine', 'BAD_ENGINE');
+          spec.sessionsRoot = path.join(AGY_DIR, 'sessions');
+        }
+        return await runs.rpc(spec);
       }
       throw noBranch('engineRun', m.op);
     } catch (e) {
@@ -3190,6 +3727,7 @@ function makeCapabilities(send, opts = {}) {
     if (op) {
       let out;
       try {
+        engineGate(m);
         out = await op.handler(m);
       } catch (e) {
         const body = e && e.capRefusal
@@ -3234,7 +3772,7 @@ function makeCapabilities(send, opts = {}) {
     endDownloads();
     for (const w of watchers.values()) try { w.close(); } catch {}
     for (const b of watchBatches.values()) if (b.timer) clearTimeout(b.timer);
-    watchers.clear(); watchBatches.clear();
+    watchers.clear(); watchBatches.clear(); watchPaths.clear();
   }
 
   // Real shutdown (the self-update exit path): nothing survives this process,
@@ -3256,10 +3794,11 @@ function makeCapabilities(send, opts = {}) {
   // so a master already holding that generation asks nothing (agent.js).
   // `codexNative`: whether Codex turns run on the native harness, which agent.js
   // advertises as the `codexNative` cap (docs/codex-native.md, Cutover).
-  return { handle, park, destroy, roots: ROOTS, busy: () => runs.busy() > 0, engineRuns: () => runs.list(), engineServers: () => runs.servers(), codexNative: () => !!(runs && runs.codexNative && runs.codexHarness), indexPeek: () => (sessionIndex ? sessionIndex.refresh() : Promise.resolve(null)) };
+  // `setDisabledEngines`: the welcome's and the `engines` frame's list (agent.js).
+  return { handle, park, destroy, setDisabledEngines, disabledEngines: () => [...offEngines], roots: ROOTS, busy: () => runs.busy() > 0, engineRuns: () => runs.list(), engineServers: () => runs.servers(), codexNative: () => !!(runs && runs.codexNative && runs.codexHarness), indexPeek: () => (sessionIndex ? sessionIndex.refresh() : Promise.resolve(null)) };
 }
 
 // bgLogPathOk is exported for the same reason `confined` is: it is a security
 // boundary, and a boundary that can only be exercised through a live WebSocket
 // is a boundary nobody tests. See tests/bg-shell-confinement.mjs.
-module.exports = { makeCapabilities, confined, bgLogPathOk, claudeEffortLevels, ROOTS, ENGINES, resolveEngine, findEngines };
+module.exports = { makeCapabilities, makeConfinement, confined, bgLogPathOk, claudeEffortLevels, ROOTS, ENGINES, resolveEngine, findEngines, antigravityLogin, cliStatus };
