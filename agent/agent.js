@@ -878,6 +878,18 @@ let backoff = 1000;
 // same decision at two ends. Env-overridable for exactly the reason DEAD_AFTER_MS is:
 // a check has to be able to exercise the real path in milliseconds rather than half-hours.
 const BACKOFF_MAX = 30_000;
+// What the hello says about this computer, so the owner's support conversation does not open
+// with "which machine is that, what OS". Cheap reads from `os` only, nothing spawned. The
+// master stores it encrypted (lib/cloud/user-records.js); docs/security lists it.
+function hostFacts() {
+  const facts = { hostname: os.hostname(), release: os.release(), arch: os.arch(), node: process.version };
+  try { facts.osVersion = os.version(); } catch { /* older Node */ }
+  try { const c = os.cpus(); facts.cpus = c.length; facts.cpuModel = c[0] && c[0].model; } catch { /* sandboxed */ }
+  try { facts.memGb = Math.round(os.totalmem() / 1073741824); } catch { /* sandboxed */ }
+  try { facts.user = os.userInfo().username; } catch { /* no passwd entry */ }
+  return facts;
+}
+
 // How long the hello waits on the session index's dial walk (see 'open').
 const INDEX_PEEK_MS = Number(process.env.TERMDECK_AGENT_INDEX_PEEK_MS) || 1500;
 const AUTH_BACKOFF_MS = Number(process.env.TERMDECK_AGENT_AUTH_BACKOFF_MS) || 60_000;
@@ -1050,7 +1062,7 @@ function dial() {
     Promise.race([indexPeek, new Promise((r) => setTimeout(r, INDEX_PEEK_MS, null))]).catch(() => null).then((index) => {
       if (ws.readyState !== WebSocket.OPEN) return;
       try {
-        ws.send(JSON.stringify({ type: 'hello', platform: os.platform(), version: VERSION, roots: ROOTS, caps: helloCaps(), runEngines: ['claude', 'codex', 'grok', 'antigravity'], wire: protocol.WIRE, codex: fs.existsSync(ENGINES.codex), grok: fs.existsSync(ENGINES.grok), antigravity: fs.existsSync(ENGINES.antigravity), runs: caps.engineRuns(), runServers: caps.engineServers ? caps.engineServers() : undefined, persistence: PERSISTENCE || undefined, quarantine: readJson(QUARANTINE_FILE, null) || undefined, index: index || undefined, link: { endpoint: httpOf(dialledOrigin), rtt: link.rtt, failovers: link.failovers, reason: link.reason } }));
+        ws.send(JSON.stringify({ type: 'hello', platform: os.platform(), version: VERSION, host: hostFacts(), roots: ROOTS, caps: helloCaps(), runEngines: ['claude', 'codex', 'grok', 'antigravity'], wire: protocol.WIRE, codex: fs.existsSync(ENGINES.codex), grok: fs.existsSync(ENGINES.grok), antigravity: fs.existsSync(ENGINES.antigravity), runs: caps.engineRuns(), runServers: caps.engineServers ? caps.engineServers() : undefined, persistence: PERSISTENCE || undefined, quarantine: readJson(QUARANTINE_FILE, null) || undefined, index: index || undefined, link: { endpoint: httpOf(dialledOrigin), rtt: link.rtt, failovers: link.failovers, reason: link.reason } }));
       } catch { /* the socket closed under us; the redial says hello again */ }
     });
     // The origin this dial actually used, which is not always the one in agent.env: the

@@ -4,6 +4,16 @@ Termdeck ships continuously: 1,110 production deploys in the first 146 days. Thi
 curated version: the changes a user would notice, newest first. Agents self-update, so
 anything marked *(agent)* reaches connected machines on its own.
 
+## 0.1.1804 · 2026-12-09
+
+Agent release: **0.1.1008** (npm `termdeck-agent` 1.1.1008).
+
+- **The agent says which computer it is** *(agent)*. When it connects, the agent reports its
+  hostname, operating system and version, processor, memory, Node.js version and the system user
+  it runs as. Termdeck stores this encrypted, so support can tell your machines apart without
+  asking you. [Security and privacy](https://termdeck.io/docs/security#stored) lists everything
+  the master keeps.
+
 ## 0.1.1799 · 2026-12-09
 
 Agent release: **0.1.1007** (npm `termdeck-agent` 1.1.1007).

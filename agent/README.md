@@ -45,6 +45,9 @@ but nothing restarts it.
   the agent resolves it against its own disk. The writes are few and named: an attached file
   (into `~/.termdeck/uploads`, never the project), checkpoint
   restore, and engine account switching.
+- **What it reports about the computer.** On connect: hostname, OS and version, CPU, memory,
+  Node.js version and the system user it runs as (`hostFacts()` in `agent.js`). Read from
+  Node's `os` module, nothing spawned. The master stores it encrypted.
 - **Outbound only.** The agent dials the master over a reverse WebSocket. No inbound port,
   no firewall rule, no tunnel. It reaches termdeck.io directly or through the fallback address
   edge.termdeck.io; a firewall that allow-lists hosts needs both.
