@@ -4,6 +4,21 @@ Termdeck ships continuously: 1,110 production deploys in the first 146 days. Thi
 curated version: the changes a user would notice, newest first. Agents self-update, so
 anything marked *(agent)* reaches connected machines on its own.
 
+## 0.1.1810 · 2026-12-11
+
+Agent release: **0.1.1010** (npm `termdeck-agent` 1.1.1010). Includes 0.1.1009.
+
+- **Usage limits stop showing a window that already reset** *(agent)*. When a machine could not
+  read fresh limits (its Claude login had lapsed, or Anthropic was rate-limiting the read), it kept
+  showing its last reading, old percentage and all, after the window had reset. A window whose
+  reset time has passed now shows 0% until a fresh reading arrives. When several machines share
+  one login, the Usage panel shows the newest reading of that login on all of them.
+- **Project file previews skip credential files** *(agent)*. Previews and downloads in the file
+  dock refuse engine login stores and the agent's own state, including links that point at them,
+  and refuse a file that changed while it was being read.
+- **Safer failover between Termdeck addresses** *(agent)*. The agent checks a fallback address
+  more strictly before dialing it, and its health checks no longer follow redirects.
+
 ## 0.1.1804 · 2026-12-09
 
 Agent release: **0.1.1008** (npm `termdeck-agent` 1.1.1008).

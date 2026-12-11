@@ -63,6 +63,38 @@ const ROUTE_START_MS = num('TERMDECK_AGENT_ROUTE_START_MS', 5_000);
 // so it gets twice this.
 const PROBE_TIMEOUT_MS = RTT_HIGH_MS * 2;
 
+// URL supplies lowercase ASCII hostnames. Ignore a DNS root dot for comparison,
+// but retain it in the dial address so an absolute DNS name stays absolute.
+const comparableHost = (hostname) => hostname.replace(/\.$/, '');
+const hasEmptyLabel = (hostname) => !hostname || /(^\.|\.\.|\.$)/.test(hostname);
+// The site a home host shares with its failover addresses: its last two labels. An IP or
+// a single-label home (dev) has none, so only the exact host matches. This is a guess, not
+// the Public Suffix List: a home on a multi-label suffix (example.co.uk) would share co.uk,
+// which termdeck.io and its subdomains never do.
+function siteOf(home) {
+  if (/^[\d.]+$/.test(home) || home.includes(':') || home.startsWith('[') || !home.includes('.')) return null;
+  return home.split('.').slice(-2).join('.');
+}
+
+// One authorization check for welcome frames and cached routes. An IP or a
+// single-label hostname can only match the configured hostname.
+function cleanOrigin(raw, homeUrl) {
+  if (!homeUrl || typeof raw !== 'string' || !raw) return null;
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== 'ws:' && u.protocol !== 'wss:') return null;
+    if (u.protocol === 'ws:' && homeUrl.protocol === 'wss:') return null;
+    const home = comparableHost(homeUrl.hostname);
+    const host = comparableHost(u.hostname);
+    if (hasEmptyLabel(home) || hasEmptyLabel(host)) return null;
+    if (home !== host) {
+      const site = siteOf(home);
+      if (!site || (host !== site && !host.endsWith(`.${site}`))) return null;
+    }
+    return `${u.protocol}//${u.host}`;
+  } catch { return null; }
+}
+
 // The ordered dial list: what the master named (https or wss, either spelling), then the
 // floors, each passed through `clean` (agent.js cleanOrigin, which refuses anything not
 // on this install's own site) and deduplicated.
@@ -266,7 +298,7 @@ class Reroute {
 async function timed(httpOrigin, timeoutMs = PROBE_TIMEOUT_MS) {
   const started = Date.now();
   try {
-    const res = await fetch(`${httpOrigin}/healthz`, { signal: AbortSignal.timeout(timeoutMs), cache: 'no-store' });
+    const res = await fetch(`${httpOrigin}/healthz`, { signal: AbortSignal.timeout(timeoutMs), cache: 'no-store', redirect: 'error' });
     try { await res.arrayBuffer(); } catch { /* the status is the answer */ }
     const ms = Date.now() - started;
     return res.status === 200 && ms <= timeoutMs ? ms : null;
@@ -307,5 +339,5 @@ async function measure(origins, toHttp, { deadlineMs = 0, ...opts } = {}) {
 module.exports = {
   HEARTBEAT_MS, PROBE_TIMEOUT_MS, ROUTE_EVERY_MS, ROUTE_CONFIRM_MS, ROUTE_START_MS,
   RESTART_WINDOW_MS, RESTART_STEP_MAX_MS, RESTART_JITTER_MS,
-  endpointList, dialFailedOnPath, stillRestarting, RestartWindow, LinkHealth, Endpoints, Reroute, ranked, better, timed, probe, latency, measure,
+  cleanOrigin, endpointList, dialFailedOnPath, stillRestarting, RestartWindow, LinkHealth, Endpoints, Reroute, ranked, better, timed, probe, latency, measure,
 };

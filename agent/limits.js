@@ -341,13 +341,36 @@ async function fetchClaudeUsage(cred) {
   }
 }
 
+// The last good reading, served whenever a fresh one cannot be had: no token
+// (the CLI refreshes it only when it runs, so an idle box's login lapses), a 429
+// backoff, a network failure. It used to be served as it was, for as long as the
+// read kept failing, so a window that had since reset kept its old percentage:
+// a box idle past its weekly reset reported 97% for hours while the account was
+// at 2%. A window whose reset has passed now reads 0% with no reset time, and
+// `checkedAt` says when the reading was taken, so the master can prefer a fresher
+// machine on the same account (lib/limits.js).
+function lastGoodClaude(now = Date.now()) {
+  if (!cache) return null;
+  const data = cache.data;
+  const passed = (l) => {
+    const t = l && l.resetsAt ? Date.parse(l.resetsAt) : NaN;
+    return t <= now;
+  };
+  if (!Array.isArray(data.limits) || !data.limits.some(passed)) return data;
+  return { ...data, limits: data.limits.map((l) => (passed(l) ? { ...l, percent: 0, resetsAt: null } : l)) };
+}
+
 async function getClaudeLimits() {
-  if (cache && Date.now() - cache.at < CACHE_MS) return cache.data;
+  if (cache && Date.now() - cache.at < CACHE_MS) return lastGoodClaude();
   const cred = claudeCred();
-  if (!cred) return cache ? cache.data : null;
+  if (!cred) return lastGoodClaude();
   const data = await claudeUsageForToken(cred);
-  if (data) cache = { data, at: Date.now() };
-  return data || (cache ? cache.data : null); // keep the last good reading
+  if (data) {
+    data.checkedAt = Date.now();
+    cache = { data, at: data.checkedAt };
+    return data;
+  }
+  return lastGoodClaude();
 }
 
 // ---- Per-account usage, for the account meters in Settings ----
@@ -380,7 +403,7 @@ async function accountUsage(accountsLib, orgId) {
   // not clear that cache.
   const sidebarReading = () => {
     const email = tok.active && cache && cache.data.account && cache.data.account.email;
-    return email && email === tok.email ? readingFrom(cache.data, cache.at) : null;
+    return email && email === tok.email ? readingFrom(lastGoodClaude(), cache.at) : null;
   };
   if (tok.state !== 'ok') {
     const kept = tok.state === 'unknown' ? sidebarReading() : null;

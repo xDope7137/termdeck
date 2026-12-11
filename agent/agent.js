@@ -357,26 +357,7 @@ const WS_ORIGIN_FILE = path.join(HOME_DIR, '.ws-origin.json');
 // was compromised, or anything able to forge a welcome, could move the fleet's tokens to a
 // host of its choosing, permanently, since a welcome from there is what pins an origin.
 const HOME_URL = (() => { try { return new URL(HOME_MASTER); } catch { return null; } })();
-function sameSite(hostname) {
-  if (!HOME_URL) return false;
-  const home = HOME_URL.hostname.toLowerCase();
-  const h = String(hostname).toLowerCase();
-  if (h === home) return true;
-  // An IP or single-label home (dev) has no registrable domain to share.
-  if (/^[\d.]+$/.test(home) || home.includes(':') || !home.includes('.')) return false;
-  const site = home.split('.').slice(-2).join('.');
-  return h === site || h.endsWith(`.${site}`);
-}
-function cleanOrigin(raw) {
-  if (!raw || typeof raw !== 'string') return null;
-  try {
-    const u = new URL(raw);
-    if (u.protocol !== 'ws:' && u.protocol !== 'wss:') return null;
-    if (u.protocol === 'ws:' && HOME_URL && HOME_URL.protocol === 'wss:') return null;
-    if (!sameSite(u.hostname)) return null;
-    return `${u.protocol}//${u.host}`;
-  } catch { return null; }
-}
+const cleanOrigin = (raw) => endpointsLib.cleanOrigin(raw, HOME_URL);
 
 const rememberedOrigin = () => cleanOrigin(readJson(WS_ORIGIN_FILE, {}).origin);
 

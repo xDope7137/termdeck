@@ -149,6 +149,26 @@ function isCredentialStore(abs, { home = homeDir(), caseInsensitive = process.pl
   return HOME_CREDENTIAL_PATHS.some((p) => underRel(rel, caseInsensitive ? p.toLowerCase() : p));
 }
 
+// Resolve on each access: an engine can create or replace its credential files
+// after the agent connects. Keep the configured spelling as well, so a request
+// through a protected directory cannot follow one of its links out of that directory.
+async function credentialPathsOf({ home = os.homedir(), paths = [], agentHome }) {
+  const defaultAgentHome = path.join(home, '.termdeck');
+  const stateHomes = [...new Set([defaultAgentHome, agentHome].filter(Boolean).map((p) => path.resolve(p)))];
+  const locations = [
+    ...HOME_CREDENTIAL_PATHS.filter((rel) => rel !== '.termdeck').map((rel) => path.join(home, rel)),
+    path.join(home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
+    ...stateHomes.flatMap((dir) => ['agent.env', 'agent.env.cmd', 'accounts', 'codex-accounts'].map((name) => path.join(dir, name))),
+    ...paths,
+  ];
+  const resolve = async (location, state) => {
+    const lexical = path.resolve(location);
+    const real = await fsp.realpath(lexical).catch(() => lexical);
+    return { lexical, real, state };
+  };
+  return Promise.all([...locations.map((p) => resolve(p, false)), ...stateHomes.map((p) => resolve(p, true))]);
+}
+
 const badPath = (error) => ({ error, code: 'BAD_PATH' });
 
 // The whole string test, in one place, run on BOTH sides (the master re-validates
@@ -207,7 +227,7 @@ const hiddenSegment = (segments) => (segments || []).find((s) => isHiddenOrSecre
 function contained(target, root, caseInsensitive) {
   const t = caseInsensitive ? target.toLowerCase() : target;
   const r = caseInsensitive ? root.toLowerCase() : root;
-  return t === r || t.startsWith(r + path.sep);
+  return t === r || t.startsWith(r.endsWith(path.sep) ? r : r + path.sep);
 }
 
 // realpath + containment. `root` must ALREADY be a realpath (the caller resolves
@@ -217,7 +237,7 @@ function contained(target, root, caseInsensitive) {
 // Fail-closed on every error, including ENOENT: "does not exist" and "exists
 // somewhere I may not look" are answered the same way for a path that never
 // resolved, because we cannot tell them apart without looking.
-async function resolveTarget(root, segments, { caseInsensitive = process.platform === 'win32', windows = process.platform === 'win32' } = {}) {
+async function resolveTarget(root, segments, { caseInsensitive = process.platform === 'win32', windows = process.platform === 'win32', credentials } = {}) {
   // No Windows name holds a colon. `notes.pem::$DATA` names a stream of a file, and
   // by that spelling it has none of the extensions the hidden-file rule looks for.
   if (windows && segments.some((s) => s.includes(':'))) return badPath('path not permitted');
@@ -251,7 +271,14 @@ async function resolveTarget(root, segments, { caseInsensitive = process.platfor
   // The prefix test needs the separator, or root `/tmp/proj` would contain
   // `/tmp/proj-evil`. `root + sep` is exactly what stops that.
   if (!contained(target, root, caseInsensitive)) return { error: 'path not permitted', code: 'OUT_OF_ROOT' };
-  if (isCredentialStore(target, { caseInsensitive })) return { error: 'path not permitted', code: 'SECRET_BLOCKED' };
+  const protectedPaths = await credentialPathsOf(credentials || {});
+  const blocked = (candidate, location, state) =>
+    contained(candidate, location, caseInsensitive) &&
+    !(state && contained(candidate, path.join(location, 'uploads'), caseInsensitive));
+  if (protectedPaths.some(({ lexical, real, state }) =>
+    [requested, target].some((candidate) => blocked(candidate, lexical, state) || blocked(candidate, real, state)))) {
+    return { error: 'path not permitted', code: 'SECRET_BLOCKED' };
+  }
   return { target };
 }
 
@@ -386,47 +413,36 @@ const mb = (n) => `${Math.round((n / (1024 * 1024)) * 10) / 10} MB`;
 // A file that is too big to send as an image is an error rather than a silent
 // downgrade — half a PNG is not a smaller PNG.
 async function readFileCapped(target) {
-  let st;
-  try { st = await fsp.stat(target); } catch { return { error: 'File not found', code: 'NOT_FOUND' }; }
-  if (st.isDirectory()) return { error: 'That is a folder', code: 'IS_DIR' };
-  if (!st.isFile()) return { error: 'Not a regular file', code: 'NOT_A_FILE' };
-
   const mediaType = imageTypeFor(target);
-  if (mediaType) {
-    // Name both numbers. "Too large" on its own leaves the reader unable to tell
-    // a 6 MB screenshot from a 900 MB one, and so unable to guess whether
-    // resizing it is worth trying.
-    if (st.size > MAX_IMAGE_BYTES) {
-      return { error: `Image is ${mb(st.size)}, over the ${mb(MAX_IMAGE_BYTES)} preview limit`, code: 'TOO_LARGE', size: st.size, limit: MAX_IMAGE_BYTES };
-    }
-    const buf = await readCapped(target, MAX_IMAGE_BYTES);
-    return { kind: 'image', mediaType, base64: buf.toString('base64'), size: st.size };
-  }
+  // Half an image is not a preview. Text is allowed to exceed its read cap.
+  const imageLimit = (size) => size > MAX_IMAGE_BYTES
+    ? { error: `Image is ${mb(size)}, over the ${mb(MAX_IMAGE_BYTES)} preview limit`, code: 'TOO_LARGE', size, limit: MAX_IMAGE_BYTES }
+    : null;
+  const opened = await openVerified(target, mediaType ? imageLimit : null);
+  if (opened.error) return opened;
 
-  // Read the cap, not the file: a 40 MB log costs 256 KB here, and a device node
-  // that would never reach EOF costs the same. The sniff then runs over what we
-  // actually hold rather than over a second read of the same bytes.
-  const buf = await readCapped(target, MAX_TEXT_BYTES);
-  const sniff = buf.subarray(0, SNIFF_BYTES);
-  if (sniff.includes(0)) return { kind: 'binary', size: st.size };
-  return { kind: 'text', content: buf.toString('utf8'), size: st.size, truncated: st.size > buf.length };
+  const { fh, size } = opened;
+  try {
+    const buf = await readCapped(fh, mediaType ? MAX_IMAGE_BYTES : MAX_TEXT_BYTES);
+    if (mediaType) return { kind: 'image', mediaType, base64: buf.toString('base64'), size };
+    if (buf.subarray(0, SNIFF_BYTES).includes(0)) return { kind: 'binary', size };
+    return { kind: 'text', content: buf.toString('utf8'), size, truncated: size > buf.length };
+  } finally {
+    await fh.close();
+  }
 }
 
-// A whole file, opened once for a download and read in pieces off that one handle, so
-// what was checked is what is sent whatever happens to the NAME in between. `target`
-// must be resolveTarget's answer. Returns { fh, size, stamp } or { error, code }; the
-// caller closes fh. O_NONBLOCK so a fifo swapped in cannot hang the open, O_NOFOLLOW so
-// a link swapped in is not followed (neither exists on Windows), and the identity
-// check afterwards is what covers a swapped parent folder on every platform.
+// Open a canonical path from resolveTarget once, then verify the handle before
+// either a preview or a download can read it. The caller closes a returned handle.
+// O_NONBLOCK avoids hanging on a substituted FIFO, and O_NOFOLLOW rejects a
+// substituted final symlink, where those flags are available.
 const OPEN_FLAGS = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0) | (fs.constants.O_NOFOLLOW || 0);
-const tooLarge = (size) => ({ error: `This file is ${mb(size)}, over the ${mb(MAX_DOWNLOAD_BYTES)} download limit`, code: 'TOO_LARGE' });
 const moved = { error: 'The file changed while it was being opened', code: 'FILE_CHANGED' };
-async function openForSend(target) {
+async function openVerified(target, rejectSize) {
   const notAFile = (st) => (st.isDirectory() ? { error: 'That is a folder', code: 'IS_DIR' } : !st.isFile() ? { error: 'Not a regular file', code: 'NOT_A_FILE' } : null);
   let before;
   try { before = await fsp.stat(target, { bigint: true }); } catch { return { error: 'File not found', code: 'NOT_FOUND' }; }
   if (notAFile(before)) return notAFile(before);
-  if (before.size > BigInt(MAX_DOWNLOAD_BYTES)) return tooLarge(Number(before.size));
   let fh;
   try {
     fh = await fsp.open(target, OPEN_FLAGS);
@@ -440,17 +456,36 @@ async function openForSend(target) {
   try {
     const st = await fh.stat({ bigint: true });
     if (notAFile(st)) return notAFile(st);
-    if (st.size > BigInt(MAX_DOWNLOAD_BYTES)) return tooLarge(Number(st.size));
-    // Did a folder on the way turn into a link between the check and the open?
-    let real;
-    try { real = await fsp.realpath(target); } catch { return moved; }
-    const now = real === target ? await fsp.stat(target, { bigint: true }).catch(() => null) : null;
-    if (!now || now.ino !== st.ino || now.dev !== st.dev || before.ino !== st.ino || before.dev !== st.dev) return moved;
+    if (before.ino !== st.ino || before.dev !== st.dev) return moved;
+    // Linux exposes the opened path itself. A second lookup of the original
+    // name alone cannot establish where a descriptor obtained through a parent
+    // symlink actually points.
+    // A container without /proc falls back to the name checks below.
+    const openedPath = process.platform === 'linux'
+      ? await fsp.readlink(`/proc/self/fd/${fh.fd}`).catch(() => null)
+      : null;
+    if (openedPath !== null) {
+      if (openedPath !== target) return moved;
+    } else {
+      const now = await fsp.stat(target, { bigint: true }).catch(() => null);
+      if (!now || now.ino !== st.ino || now.dev !== st.dev) return moved;
+      const real = await fsp.realpath(target).catch(() => null);
+      if (real !== target) return moved;
+    }
+    const size = Number(st.size);
+    const limit = rejectSize && rejectSize(size);
+    if (limit) return limit;
     keep = true;
-    return { fh, size: Number(st.size), stamp: sendStamp(st) };
+    return { fh, size, stamp: sendStamp(st) };
   } finally {
     if (!keep) await fh.close().catch(() => {});
   }
+}
+
+async function openForSend(target) {
+  return openVerified(target, (size) => size > MAX_DOWNLOAD_BYTES
+    ? { error: `This file is ${mb(size)}, over the ${mb(MAX_DOWNLOAD_BYTES)} download limit`, code: 'TOO_LARGE' }
+    : null);
 }
 
 const sendStamp = (st) => `${st.size}:${st.mtimeNs}`;
@@ -475,15 +510,10 @@ async function readPiece({ fh, size, stamp }, offset) {
 // Explicit length, from a file descriptor: fsp.readFile on a fifo or /dev/zero
 // never returns, and "the caller asked for a file in their own project" is not
 // a guarantee that it is one.
-async function readCapped(target, maxBytes) {
-  const fd = await fsp.open(target, 'r');
-  try {
-    const buf = Buffer.alloc(maxBytes);
-    const { bytesRead } = await fd.read(buf, 0, maxBytes, 0);
-    return buf.subarray(0, bytesRead);
-  } finally {
-    await fd.close();
-  }
+async function readCapped(fh, maxBytes) {
+  const buf = Buffer.alloc(maxBytes);
+  const { bytesRead } = await fh.read(buf, 0, maxBytes, 0);
+  return buf.subarray(0, bytesRead);
 }
 
 module.exports = {

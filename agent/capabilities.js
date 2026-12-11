@@ -788,7 +788,8 @@ async function getClaudeModels() {
     }
   } catch (err) {
     if (err.code === 'MODELS_UNAVAILABLE') throw err; // already the honest failure
-    return claudeModelsOrThrow(err.message);
+    // Fetch and JSON errors can quote request headers or response content.
+    return claudeModelsOrThrow('the model list request failed');
   } finally {
     clearTimeout(timer);
   }
@@ -2160,6 +2161,18 @@ function makeCapabilities(send, opts = {}) {
     if (!cwdIsProjectShaped(root)) throw fail('path not permitted', 'OUT_OF_ROOT');
     return root;
   };
+  // Match the files the login and settings code actually reads, even when the
+  // engine home itself is a project. Grok's entire store is already protected
+  // at its default location, so apply that rule to its configured home as well.
+  const projectCredentialPaths = [
+    ...['.credentials.json', '.claude.json', 'settings.json', 'settings.local.json'].map((name) => path.join(CLAUDE_DIR, name)),
+    ...['auth.json', 'config.toml'].map((name) => path.join(dirs.codexHome, name)),
+    GROK_DIR, path.join(GROK_DIR, 'auth.json'),
+    ...(AGY_DIR ? ['accounts', 'usage-homes'].map((name) => path.join(AGY_DIR, name)) : []),
+    // agent.js can load its env next to the install even without TERMDECK_HOME.
+    path.join(__dirname, '..', 'agent.env'),
+    path.join(__dirname, '..', 'agent.env.cmd'),
+  ];
   const projectFilesError = { onError: (e) => ({ error: denied(e) ? 'Permission denied' : (e.code || e.message), code: denied(e) ? 'DENIED' : 'FILES_FAILED' }) };
 
   // The one file or folder a request means, or a refusal. Every gate there is, in one
@@ -2191,7 +2204,9 @@ function makeCapabilities(send, opts = {}) {
     const asked = m.includeHidden ? null : projectFilesLib.hiddenSegment(v.segments);
     if (asked && !(readsFile && projectFilesLib.imageTypeFor(m.relPath))) throw refuseHidden(asked);
 
-    const r = await projectFilesLib.resolveTarget(root, v.segments);
+    const r = await projectFilesLib.resolveTarget(root, v.segments, {
+      credentials: { paths: projectCredentialPaths, agentHome: path.dirname(uploadsRoot()) },
+    });
     if (r.error) throw fail(r.error, r.code);
 
     // ...and again on the file the path RESOLVED to, which is the half that holds. A
@@ -2212,8 +2227,7 @@ function makeCapabilities(send, opts = {}) {
   defineOp('projectFiles', async (m) => {
     if (!projectFilesLib || !indexHeadLib) throw fail('agent is out of date (project-files module missing). Update the agent', 'AGENT_OUTDATED');
     const { root, target } = await projectTargetOf(m, m.op === 'read');
-    // Every read below uses `target`, the RESOLVED path, never the request string.
-    // Same TOCTOU rule as restore and mutate.
+    // Verify the opened file against this resolved target before reading preview bytes.
     if (m.op === 'read') {
       const data = await projectFilesLib.readFileCapped(target);
       if (data.error) throw fail(data.error, data.code);
