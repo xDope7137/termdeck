@@ -529,6 +529,19 @@ function engineExe(kind) {
   if (prev && isExeFile(prev) && !(kind === 'grok' && grokOther(prev))) return prev;
   return (engineMemo[kind] = resolveEngine(kind, envVar, extra(), last ? last() : []));
 }
+// The one installer (agent/engine-install.js) for this process; see sharedInstaller.
+let installerSingleton = null;
+const installerHooks = { onInstalled: () => {} };
+function sharedInstaller() {
+  if (installerSingleton || !engineInstallLib || !engineInstallLib.createInstaller) return installerSingleton;
+  installerSingleton = engineInstallLib.createInstaller({
+    shim: cmdShimSpawn,
+    onInstalled: (engine, action) => { try { installerHooks.onInstalled(engine, action); } catch {} },
+    // Does the CLI start after an update? Asked of the path resolved afresh.
+    verify: (engine) => { delete engineMemo[engine]; const exe = ENGINES[engine]; return isExeFile(exe) ? runVersion(exe) : null; },
+  });
+  return installerSingleton;
+}
 const ENGINES = {};
 for (const kind of Object.keys(ENGINE_CANDIDATES)) {
   Object.defineProperty(ENGINES, kind, { enumerable: true, get: () => engineExe(kind) });
@@ -1037,6 +1050,16 @@ async function cliStatus({ off = [] } = {}) {
         try { row.signIn = agyLoginLib.signInSupport(); } catch { /* same */ }
       }
       if (catalog) row.models = catalog;
+      // How this copy is updated (agent/engine-install.js updatePlan): 'npm' or
+      // 'self' the agent can run, 'manual' with the command for the machine. The
+      // master offers Update only for the first two.
+      if (row.installed && engineInstallLib && engineInstallLib.updatePlan && engineInstallLib.PACKAGES[engine]) {
+        try {
+          const plan = engineInstallLib.updatePlan(engine, exe);
+          row.updateVia = plan.kind;
+          if (plan.kind === 'manual' && plan.command) row.updateCommand = plan.command;
+        } catch { /* never fail the whole status over it */ }
+      }
       return row;
     })
   );
@@ -1422,6 +1445,16 @@ function makeCapabilities(send, opts = {}) {
   };
   const switchedOff = (engine) => fail(`${engine} is switched off on this machine. Turn it on in Termdeck, Settings, Machines & accounts`, 'ENGINE_OFF');
   // Thrown before a handler runs, so the refusal rides the op's own reply.
+  // A CLI whose files npm is replacing is not started: a turn, an rpc, or (for
+  // Codex) a read that would spawn its app-server. The update takes a minute.
+  function updateGate(m) {
+    const inst = opts.engineInstaller || (engineInstallLib && installerSingleton);
+    const busy = inst && typeof inst.busyWith === 'function' ? inst.busyWith() : null;
+    if (!busy) return;
+    const hit = (m.t === 'engineRun' && (m.op === 'start' || m.op === 'rpc') && m.engine === busy)
+      || (busy === 'codex' && (m.t === 'codex' || m.t === 'codexAccounts'));
+    if (hit) throw fail(`${engineInstallLib.nameOf ? engineInstallLib.nameOf(busy) : busy} is being updated on this machine. Try again in a minute.`, 'ENGINE_UPDATING');
+  }
   function engineGate(m) {
     if (!offEngines.size) return;
     const off = (e) => { if (offEngines.has(e)) throw switchedOff(e); };
@@ -3146,15 +3179,45 @@ function makeCapabilities(send, opts = {}) {
 
   // Install a missing engine's CLI (agent/engine-install.js). The master names
   // the engine; the package is the agent's own table, never the caller's.
-  const installer = opts.engineInstaller || (engineInstallLib && engineInstallLib.createInstaller({
-    shim: cmdShimSpawn,
-    onInstalled: () => { claudeModelCache = null; try { require('./limits').invalidateClaudeCache(); } catch {} },
-  }));
+  // One installer per agent PROCESS, not per link: an update outlives a reconnect,
+  // and a second link must see it in progress (BUSY, the chat gate below) rather
+  // than start another npm into the same folder. Its hooks follow the newest link.
+  installerHooks.onInstalled = (engine, action) => {
+    claudeModelCache = null;
+    try { require('./limits').invalidateClaudeCache(); } catch {}
+    // An update may have put the new copy somewhere else (~/.local after a
+    // prefix it could not write), so the remembered path is asked again. A
+    // shared child (Codex, Grok) still runs the old version: it is dropped
+    // while no turn is on it, and the next turn starts the new one.
+    if (action === 'update') {
+      delete engineMemo[engine];
+      if (engine !== 'claude' && runs && typeof runs.recycle === 'function' && !engineTurnRunning(engine)) {
+        try { Promise.resolve(runs.recycle(engine)).catch(() => {}); } catch {}
+      }
+    }
+  };
+  const installer = opts.engineInstaller || sharedInstaller();
+  const engineTurnRunning = (engine) => !!(runs && typeof runs.list === 'function'
+    && runs.list().some((r) => r.engine === engine && !r.exited && !r.finished && (r.current || r.held)));
   defineOp('engineInstall', async (m) => {
     if (!installer) throw fail('agent is out of date (engine-install module missing). Update the agent', 'AGENT_OUTDATED');
     const payload = m.payload && typeof m.payload === 'object' ? m.payload : {};
     if (m.op === 'start') {
       try { return { data: installer.start(String(payload.engine || '')) }; }
+      catch (e) { throw fail(e.message, e.code || null); }
+    }
+    // Update the CLI the agent runs to its newest release. Refused while a turn
+    // of that engine is running: a CLI replaced under a turn can end it.
+    if (m.op === 'update') {
+      const engine = String(payload.engine || '');
+      if (!installer.update) throw fail('agent is out of date. Update the agent', 'AGENT_OUTDATED');
+      if (!engineInstallLib.PACKAGES[engine]) throw fail(`Unknown engine: ${engine}`, 'BAD_ENGINE');
+      const exe = ENGINES[engine];
+      if (!isExeFile(exe)) throw fail(`${engine} is not installed on this machine`, 'NOT_INSTALLED');
+      if (engineTurnRunning(engine)) throw fail(`A ${engineInstallLib.nameOf(engine)} chat is running on this machine. Update it once the chat finishes.`, 'ENGINE_BUSY');
+      // The version now is what goes back if the new release will not start.
+      const before = await runVersion(exe).catch(() => null);
+      try { return { data: installer.update(engine, exe, { before }) }; }
       catch (e) { throw fail(e.message, e.code || null); }
     }
     if (m.op === 'status') return { data: installer.status() };
@@ -3763,6 +3826,7 @@ function makeCapabilities(send, opts = {}) {
       let out;
       try {
         engineGate(m);
+        updateGate(m);
         out = await op.handler(m);
       } catch (e) {
         const body = e && e.capRefusal

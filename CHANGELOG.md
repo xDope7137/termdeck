@@ -4,6 +4,23 @@ Termdeck ships continuously: 1,110 production deploys in the first 146 days. Thi
 curated version: the changes a user would notice, newest first. Agents self-update, so
 anything marked *(agent)* reaches connected machines on its own.
 
+## 0.1.1825 · 2026-12-12
+
+Agent release: **0.1.1015** (npm `termdeck-agent` 1.1.1015). Includes 0.1.1011 to 0.1.1014.
+
+- **Update a coding CLI in one click** *(agent)*. Termdeck checks Claude Code, Codex and Grok
+  against their newest releases. When a machine is behind, a card says so and offers **Update**.
+  The machine page and the model menu show the installed version and the same button. A copy
+  installed with npm is reinstalled in place. Claude Code and Grok from their makers' installers
+  run their own updaters. Homebrew copies get the command to run instead.
+  [Updating from Termdeck](https://termdeck.io/docs/engines#update-from-termdeck) has the details.
+- **Updates that cannot break a machine** *(agent)*. An update waits while a chat on that CLI is
+  running, and new chats on it wait until the update ends. Afterwards the machine checks that the
+  CLI starts. If the new release does not, the previous version goes back on.
+- **Codex pages survive a restarting app-server** *(agent)*. A list or transcript read caught by
+  the Codex server exiting is asked again of a fresh one instead of failing with "codex app-server
+  exited". A Codex updated on disk is picked up without restarting the agent.
+
 ## 0.1.1810 · 2026-12-11
 
 Agent release: **0.1.1010** (npm `termdeck-agent` 1.1.1010). Includes 0.1.1009.

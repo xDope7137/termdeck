@@ -328,9 +328,9 @@ const TABLE = [
   {
     name: 'engineInstall',
     timeoutMs: 15_000,
-    ops: ['start', 'status'],
-    codes: ['AGENT_OUTDATED', 'BAD_ENGINE', 'BUSY'],
-    note: "npm install -g of one engine's own package; the caller names the engine, never the package",
+    ops: ['start', 'update', 'status'],
+    codes: ['AGENT_OUTDATED', 'BAD_ENGINE', 'BUSY', 'NOT_INSTALLED', 'ENGINE_BUSY', 'MANUAL_UPDATE'],
+    note: "npm install -g of one engine's own package, or its update; the caller names the engine, never the package",
   },
   {
     name: 'codexAccounts',
@@ -358,7 +358,7 @@ const TABLE = [
     timeoutMs: 15_000,
     ops: ['start', 'answer', 'steer', 'submit', 'hold', 'interrupt', 'control', 'stop', 'list', 'rpc', 'recycle'],
     opTimeoutMs: { control: 20_000, rpc: 40_000 },
-    codes: ['AGENT_OUTDATED', 'BAD_ENGINE', 'BAD_CWD', 'BAD_RUN', 'NO_RUN', 'BUSY', 'SPAWN_FAILED', 'RUN_FAILED', 'STEER_NOT_READY', 'STEER_FAILED', 'STEER_BUSY'],
+    codes: ['AGENT_OUTDATED', 'BAD_ENGINE', 'BAD_CWD', 'BAD_RUN', 'NO_RUN', 'BUSY', 'SPAWN_FAILED', 'RUN_FAILED', 'STEER_NOT_READY', 'STEER_FAILED', 'STEER_BUSY', 'ENGINE_UPDATING'],
     note: 'a turn run on the machine: the CLI read here, engine events back (agent/engine-runs.js)',
   },
   { name: 'engineEvents', family: 'stream', reply: 'engineEvent', note: "one run's engine events from a seq on: the missed ones, then live, deltas batched" },
@@ -374,7 +374,7 @@ const TABLE = [
     timeoutMs: 30_000,
     ops: ['threads', 'thread', 'turns', 'items', 'rename', 'revert', 'archive', 'unarchive', 'models', 'mcpStatus', 'skills', 'rateLimits', 'account', 'config', 'info'],
     opTimeoutMs: { threads: 60_000, turns: 45_000, items: 45_000 },
-    codes: ['AGENT_OUTDATED', 'BAD_ENGINE', 'BAD_RUN', 'NOT_NATIVE', 'CODEX_RPC', 'CODEX_RPC_TIMEOUT', 'CODEX_DOWN', 'CODEX_TOO_OLD', 'SPAWN_FAILED'],
+    codes: ['AGENT_OUTDATED', 'BAD_ENGINE', 'BAD_RUN', 'NOT_NATIVE', 'CODEX_RPC', 'CODEX_RPC_TIMEOUT', 'CODEX_DOWN', 'CODEX_TOO_OLD', 'SPAWN_FAILED', 'ENGINE_UPDATING'],
     note: "one whitelisted call on the machine's shared codex app-server; Codex's result back as it gave it",
   },
   // The shared server's news that no run owns (a thread a terminal TUI wrote, a

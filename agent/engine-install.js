@@ -253,12 +253,74 @@ function npmCommand({ platform = process.platform, execPath = process.execPath }
 
 const permissionDenied = (text) => /\bEACCES\b|\bEPERM\b|permission denied/i.test(text);
 
-function createInstaller({ spawnFn = spawn, npm = npmCommand, shim = null, onInstalled = () => {}, timeoutMs = TIMEOUT_MS, home = os.homedir(), platform = process.platform } = {}) {
-  let current = null; // { engine, child, startedAt, tail }
-  let last = null;    // { engine, ok, error, finishedAt, prefix }
+// ── Updating an installed CLI ────────────────────────────────────────────────
+// The copy that is updated is the one the agent runs, so the plan starts from
+// that file. A copy npm put there is reinstalled at @latest into the same prefix
+// (a second copy somewhere else would leave the old one first on PATH). Claude's
+// native installer has its own `claude update`, and xAI's installer (~/.grok/bin)
+// its `grok update`; each also installs a named version, which is how a release
+// that will not start is rolled back (run with the PREVIOUS binary, still on
+// disk, since the new one may not start). Homebrew and anything else is updated
+// the way it was installed, which the owner does on the machine: the agent runs
+// nothing it cannot name from this file.
+const SELF_UPDATE = {
+  claude: { args: ['update'], back: (v) => ['install', v, '--force'] },
+  grok: { args: ['update'], back: (v) => ['update', '--version', v] },
+};
+const NAMES = { claude: 'Claude Code', codex: 'Codex', grok: 'Grok' };
+const nameOf = (engine) => NAMES[engine] || engine;
 
-  function run(engine, args, done) {
-    const exe = npm();
+// The npm prefix that owns `exe` for `pkg`, or null. POSIX: the bin is a link into
+// <prefix>/lib/node_modules/<pkg>. Windows: <prefix>\claude.cmd sits beside
+// <prefix>\node_modules\<pkg>.
+function npmOwner(exe, pkg, { platform = process.platform, realpath = (f) => fs.realpathSync(f), isDir = isDirectory } = {}) {
+  const p = platform === 'win32' ? path.win32 : path.posix;
+  const dir = p.dirname(exe);
+  if (isDir(p.join(dir, 'node_modules', ...pkg.split('/')))) return { prefix: platform === 'win32' ? dir : (p.basename(dir) === 'bin' ? p.dirname(dir) : dir) };
+  let real;
+  try { real = realpath(exe); } catch { return null; }
+  const needle = `${p.sep}node_modules${p.sep}${pkg.split('/').join(p.sep)}${p.sep}`;
+  const at = real.indexOf(needle);
+  if (at < 0) return null;
+  const modules = real.slice(0, at);
+  if (platform === 'win32') return { prefix: modules };
+  return { prefix: p.basename(modules) === 'lib' ? p.dirname(modules) : modules };
+}
+
+function isDirectory(d) { try { return fs.statSync(d).isDirectory(); } catch { return false; } }
+
+// What an update of `engine` at `exe` would run: { kind: 'npm', prefix } |
+// { kind: 'self', args, back, real } | { kind: 'manual', command, error }.
+// `real` is the file behind the launcher now, the binary a roll back runs.
+function updatePlan(engine, exe, opts = {}) {
+  const pkg = PACKAGES[engine];
+  if (!pkg) return { kind: 'manual', command: null, error: `Termdeck cannot update ${engine} from the dashboard.` };
+  const owner = exe ? npmOwner(exe, pkg, opts) : null;
+  if (owner) return { kind: 'npm', prefix: owner.prefix };
+  let real = exe || '';
+  try { real = (opts.realpath || ((f) => fs.realpathSync(f)))(exe); } catch {}
+  const brew = /[\\/]Cellar[\\/]([^\\/]+)[\\/]/.exec(real) || /[\\/]Caskroom[\\/]([^\\/]+)[\\/]/.exec(real);
+  if (!brew && SELF_UPDATE[engine]) return { kind: 'self', args: SELF_UPDATE[engine].args, back: SELF_UPDATE[engine].back, real };
+  const command = brew ? `brew upgrade ${brew[1]}` : `npm install -g ${pkg}@latest`;
+  return { kind: 'manual', command, error: `This ${nameOf(engine)} was not installed with npm, so it is updated the way it was installed. On the machine, run: ${command}` };
+}
+
+// A version this file may hand back to npm: digits and a plain pre-release tag,
+// nothing a shell or npm could read as anything else.
+const SAFE_VERSION = /^\d{1,6}\.\d{1,6}\.\d{1,6}(?:-[0-9A-Za-z.]{1,40})?$/;
+function versionOf(line) {
+  const m = /(\d{1,6}\.\d{1,6}\.\d{1,6}(?:-[0-9A-Za-z.]{1,40})?)/.exec(String(line || ''));
+  return m && SAFE_VERSION.test(m[1]) ? m[1] : null;
+}
+
+// `verify(engine)` resolves the CLI's --version line after an update, or null when
+// it does not start. Without one, an update is taken at npm's word.
+function createInstaller({ spawnFn = spawn, npm = npmCommand, shim = null, onInstalled = () => {}, verify = null, timeoutMs = TIMEOUT_MS, home = os.homedir(), platform = process.platform } = {}) {
+  let current = null; // { engine, child, startedAt, tail }
+  let last = null;    // { engine, action, ok, error, finishedAt, prefix, version, rolledBack }
+
+  function run(engine, args, done, file0 = null) {
+    const exe = file0 || npm();
     let file = exe;
     let argv = args;
     let opts = { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, npm_config_yes: 'true', npm_config_fund: 'false', npm_config_audit: 'false' } };
@@ -286,24 +348,117 @@ function createInstaller({ spawnFn = spawn, npm = npmCommand, shim = null, onIns
     child.on('exit', (code) => end({ ok: code === 0, text, code }));
   }
 
-  function finish(engine, r, prefix) {
+  const whyOf = (engine, r) => {
     const why = String(r.text || '').trim().split('\n').filter(Boolean).slice(-6).join('\n');
+    return r.code === 'ENOENT' ? 'npm was not found on this machine. Install Node.js (it includes npm), then try again.' : (busyFile(r.text) ? `A running ${nameOf(engine)} is holding its files. Wait for its chats to finish, then try again.` : (why || `exited with code ${r.code}`));
+  };
+
+  function finish(engine, r, prefix, extra = {}) {
+    const action = current ? current.action : 'install';
     last = {
       engine,
+      action,
       ok: r.ok,
-      error: r.ok ? null : (r.code === 'ENOENT' ? 'npm was not found on this machine. Install Node.js (it includes npm), then try again.' : (why || `npm exited with code ${r.code}`)),
+      error: r.ok ? null : (extra.error || whyOf(engine, r)),
       finishedAt: Date.now(),
       prefix: prefix || null,
+      version: extra.version || null,
+      rolledBack: !!extra.rolledBack,
     };
     current = null;
-    if (r.ok) { try { onInstalled(engine); } catch {} }
+    // An update that ran at all may have moved files, so the caches are dropped
+    // whatever the verdict.
+    if (r.ok || action === 'update') { try { onInstalled(engine, action); } catch {} }
   }
+
+  const ask = async (engine) => {
+    if (!verify) return undefined;
+    try { return await verify(engine); } catch { return null; }
+  };
+
+  // After an update: does the CLI still start? If not, and npm owns it, the
+  // version that was there before goes back. The caller's CLI is never left
+  // missing because of a release that will not run here.
+  async function settleUpdate(engine, r, plan, prefix, before) {
+    const now = await ask(engine);
+    if (now === undefined) return finish(engine, r, prefix); // no verifier: npm's word
+    if (now) {
+      if (r.ok) return finish(engine, r, prefix, { version: now });
+      return finish(engine, r, prefix, { error: `${whyOf(engine, r)}\nThe version that was there still works.` });
+    }
+    const label = `${nameOf(engine)} v${before}`;
+    // npm reinstalls the old version into the same prefix; a self-updating CLI
+    // is asked by its previous binary, which the update left on disk.
+    const oldBin = plan.kind === 'self' && plan.real && isFile(plan.real) ? plan.real : null;
+    const by = plan.kind === 'npm'
+      ? { file: null, args: ['install', '-g', '--prefix', plan.prefix, `${PACKAGES[engine]}@${before}`], hand: `npm install -g ${PACKAGES[engine]}@${before}` }
+      : oldBin && plan.back ? { file: oldBin, args: plan.back(before), hand: `${oldBin} ${plan.back(before).join(' ')}` } : null;
+    if (!before || !by) {
+      return finish(engine, { ok: false, text: r.text, code: r.code }, prefix, {
+        error: `${nameOf(engine)} does not start after the update.${engine === 'claude' ? ' Run claude doctor on the machine.' : ` Run npm install -g ${PACKAGES[engine]} on the machine.`}`,
+      });
+    }
+    current.tail = '';
+    run(engine, by.args, async (back) => {
+      const again = back.ok ? await ask(engine) : null;
+      if (again) return finish(engine, { ok: false, text: '' }, prefix, { rolledBack: true, version: again, error: `The new release did not start on this machine, so ${label} was put back. Your chats are unaffected.` });
+      return finish(engine, { ok: false, text: back.text, code: back.code }, prefix, { error: `The new release did not start, and putting ${label} back failed: ${whyOf(engine, back)}\nRun ${by.hand} on the machine.` });
+    }, by.file);
+  }
+
+  // Updates the copy at `exe` (updatePlan). Throws MANUAL_UPDATE, with the
+  // command for the machine, when that copy is not one the agent can update.
+  // Removing what is not there succeeds, and a removal that fails is not the
+  // verdict: what follows says whether it worked. The ~/.local prefix is where a
+  // permission-denied install of it went.
+  function removeReplaced(engine, then) {
+    const old = REPLACES[engine] || [];
+    if (!old.length) return then();
+    run(engine, ['uninstall', '-g', ...old], () => {
+      if (platform === 'win32') return then();
+      run(engine, ['uninstall', '-g', '--prefix', path.join(home, '.local'), ...old], () => then());
+    });
+  }
+
+  // `before` is the version line the CLI gave before the update (the roll back
+  // target). Only a plain version from it is ever handed to npm.
+  function update(engine, exe, { before = null } = {}) {
+    if (!PACKAGES[engine]) throw Object.assign(new Error(`Unknown engine: ${engine}`), { code: 'BAD_ENGINE' });
+    if (current) throw Object.assign(new Error(`Already ${current.action === 'update' ? 'updating' : 'installing'} ${current.engine}`), { code: 'BUSY' });
+    const plan = updatePlan(engine, exe, { platform });
+    if (plan.kind === 'manual') throw Object.assign(new Error(plan.error), { code: 'MANUAL_UPDATE' });
+    const was = versionOf(before);
+    current = { engine, action: 'update', child: null, startedAt: Date.now(), tail: '' };
+    last = null;
+    const settle = (r, prefix) => settleUpdate(engine, r, plan, prefix, was).catch((e) => finish(engine, { ok: false, text: e.message }, prefix));
+    const go = () => {
+      if (plan.kind === 'self') return run(engine, plan.args, (r) => settle(r, null), exe); // a .cmd goes through the shim in run()
+      const pkg = `${PACKAGES[engine]}@latest`;
+      run(engine, ['install', '-g', '--prefix', plan.prefix, pkg], (r) => {
+        if (r.ok || platform === 'win32' || !permissionDenied(r.text)) return settle(r, plan.prefix);
+        // A prefix this user cannot write (a distro Node under /usr): the new copy
+        // goes to ~/.local, whose bin the resolver reads before PATH.
+        const prefix = path.join(home, '.local');
+        current.tail = '';
+        run(engine, ['install', '-g', '--prefix', prefix, pkg], (r2) => settle(r2, prefix));
+      });
+    };
+    // As for an install: a package that owns the same command (the community
+    // grok-cli) makes npm refuse to link the new one, and Grok's own updater
+    // installs through npm too (seen on a real machine: EEXIST ~/.local/bin/grok).
+    removeReplaced(engine, go);
+    return { started: true, engine, action: 'update' };
+  }
+
+  // The engine being installed or updated right now, or null. A chat does not
+  // start on a CLI whose files are being replaced.
+  const busyWith = () => (current ? current.engine : null);
 
   function start(engine) {
     const pkg = PACKAGES[engine];
     if (!pkg) throw Object.assign(new Error(`Unknown engine: ${engine}`), { code: 'BAD_ENGINE' });
     if (current) throw Object.assign(new Error(`Already installing ${current.engine}`), { code: 'BUSY' });
-    current = { engine, child: null, startedAt: Date.now(), tail: '' };
+    current = { engine, action: 'install', child: null, startedAt: Date.now(), tail: '' };
     last = null;
     const install = () => run(engine, ['install', '-g', pkg], (r) => {
       if (r.ok || platform === 'win32' || !permissionDenied(r.text)) return finish(engine, r);
@@ -311,26 +466,19 @@ function createInstaller({ spawnFn = spawn, npm = npmCommand, shim = null, onIns
       current.tail = '';
       run(engine, ['install', '-g', '--prefix', prefix, pkg], (r2) => finish(engine, r2, prefix));
     });
-    // Removing what is not there succeeds, and a removal that fails is not this
-    // install's verdict: the install that follows says whether it worked. The
-    // ~/.local prefix is where a permission-denied install of it went.
-    const old = REPLACES[engine] || [];
-    if (!old.length) install();
-    else {
-      run(engine, ['uninstall', '-g', ...old], () => {
-        if (platform === 'win32') return install();
-        run(engine, ['uninstall', '-g', '--prefix', path.join(home, '.local'), ...old], () => install());
-      });
-    }
+    removeReplaced(engine, install);
     return { started: true, engine };
   }
 
   function status() {
-    if (current) return { inProgress: true, engine: current.engine, startedAt: current.startedAt, tail: current.tail.slice(-800) };
-    return { inProgress: false, ...(last ? { engine: last.engine, result: { ok: last.ok, error: last.error, prefix: last.prefix } } : {}) };
+    if (current) return { inProgress: true, engine: current.engine, action: current.action, startedAt: current.startedAt, tail: current.tail.slice(-800) };
+    return { inProgress: false, ...(last ? { engine: last.engine, action: last.action, result: { ok: last.ok, error: last.error, prefix: last.prefix, version: last.version, rolledBack: last.rolledBack } } : {}) };
   }
 
-  return { start, status };
+  return { start, update, status, busyWith };
 }
 
-module.exports = { PACKAGES, REPLACES, binDirs, widenPath, usableDirs, shellDirs, createFinder, createInstaller };
+// Windows will not replace a program that is running (a Codex app-server, say).
+const busyFile = (text) => /\bEBUSY\b|resource busy or locked/i.test(String(text || ''));
+
+module.exports = { nameOf, PACKAGES, REPLACES, binDirs, widenPath, usableDirs, shellDirs, createFinder, createInstaller, updatePlan, npmOwner, versionOf };

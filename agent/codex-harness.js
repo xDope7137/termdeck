@@ -118,6 +118,27 @@ const OPS = {
 const OP_NAMES = [...Object.keys(OPS), 'info'];
 
 const refuse = (message, code) => Object.assign(new Error(message), { code });
+
+// Calls that only read, so asking again changes nothing: a read caught by its
+// server's exit (a crash, a recycle, a CLI update, the process killed) is asked
+// once more of a fresh server instead of failing the page that asked
+// ("Could not load transcript: codex app-server exited (code 0)", 2026-12-12).
+const READ_METHOD = /\/(list|read)$/;
+
+// Which codex binary a path is right now: its real file, inode, mtime and size.
+// An update (npm, the standalone installer) writes a new file, so the key moves
+// while a long-lived server keeps running the old one. Null when it cannot be
+// read (a bare name, a missing file): then nothing is compared.
+function exeKeyOf(exe) {
+  try {
+    const fs = require('fs');
+    const real = fs.realpathSync(exe);
+    const st = fs.statSync(real);
+    return `${real}:${st.ino}:${st.mtimeMs}:${st.size}`;
+  } catch {
+    return null;
+  }
+}
 const isActiveWriterRefusal = (err) => /active writer/i.test(String((err && (err.message || err)) || ''));
 const clean = (o) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined && v !== null));
 
@@ -151,6 +172,7 @@ function createCodexHarness(opts = {}) {
   const spawnFn = cfg.spawn || require('child_process').spawn;
   const kill = cfg.kill || ((child, signal) => { try { child.kill(signal); } catch {} });
   const reapCommands = cfg.reapCommands || null;
+  const exeKey = cfg.exeKey || exeKeyOf;
   const timers = cfg.timers || { setTimeout, clearTimeout };
   const timer = (fn, ms) => {
     const t = timers.setTimeout(fn, ms);
@@ -174,6 +196,7 @@ function createCodexHarness(opts = {}) {
     }
     const client = createCodexClient({ transport: spawned.transport, clientInfo: { name: 'termdeck', version: AGENT_VERSION }, timeoutMs: cfg.rpcMs, timers });
     const srv = {
+      exeKey: exeKey(spec.exe),
       child: spawned.child,
       transport: spawned.transport,
       client,
@@ -194,9 +217,33 @@ function createCodexHarness(opts = {}) {
   }
 
   function ensureServer(spec) {
+    if (server && !server.exited && !server.retiring && stale(server, spec)) retire(server);
     if (server && !server.exited && !server.retiring) return server;
     server = spawnServer(spec);
     return server;
+  }
+
+  // The codex on disk is no longer the one this server runs (the CLI was
+  // updated, or the spec now names another binary), and no turn is on it. The
+  // server is shared and lives as long as the agent, so without this an update
+  // never reached it: the model menu kept the old CLI's catalogue (a new model
+  // missing on one machine and listed on another, 2026-12-12). A server with a
+  // turn on it is kept until that turn ends; the next call after it switches.
+  function stale(srv, spec) {
+    if (!spec || !spec.exe || !srv.exeKey) return false;
+    const now = exeKey(spec.exe);
+    if (!now || now === srv.exeKey) return false;
+    for (const run of runs) if (run.server === srv && !run.finished) return false;
+    return true;
+  }
+
+  // Out of the way of new calls at once, gone a beat later. A read still in
+  // flight on it is asked again of the new one (READ_METHOD in request).
+  function retire(srv) {
+    if (server === srv) server = null;
+    srv.retiring = true;
+    timer(() => { if (!srv.exited) kill(srv.child, 'SIGTERM'); }, cfg.recycleKillMs);
+    timer(() => { if (!srv.exited) kill(srv.child, 'SIGKILL'); }, cfg.recycleKillMs + 2000);
   }
 
   /* ---------------- routing ---------------- */
@@ -610,8 +657,13 @@ function createCodexHarness(opts = {}) {
   // same server without knowing which binary it is.
   async function request(method, params, { timeoutMs = null } = {}, spec = null) {
     const use = spec || (defaultSpec ? defaultSpec() : null);
-    const srv = ensureServer(use);
-    return srv.client.request(method, params, timeoutMs ? { timeoutMs } : undefined);
+    const opts = timeoutMs ? { timeoutMs } : undefined;
+    try {
+      return await ensureServer(use).client.request(method, params, opts);
+    } catch (e) {
+      if (!(e && e.code === 'CODEX_EXITED' && READ_METHOD.test(method))) throw e;
+      return ensureServer(use).client.request(method, params, opts);
+    }
   }
 
   // The `codex` capability: one whitelisted call, its result as Codex gave it.

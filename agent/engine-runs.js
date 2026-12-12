@@ -393,6 +393,7 @@ function createRunRegistry(opts = {}) {
     reapCommands,
     rpcMs: cfg.codexRpcMs,
     resumeMs: cfg.codexResumeMs,
+    exeKey: cfg.codexExeKey,
     injectMs: cfg.codexInjectMs,
     startGraceMs: cfg.codexStartGraceMs,
   }) : null;
