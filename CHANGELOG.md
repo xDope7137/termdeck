@@ -4,6 +4,22 @@ Termdeck ships continuously: 1,110 production deploys in the first 146 days. Thi
 curated version: the changes a user would notice, newest first. Agents self-update, so
 anything marked *(agent)* reaches connected machines on its own.
 
+## 0.1.1843 · 2026-12-16
+
+Agent release: **0.1.1017** (npm `termdeck-agent` 1.1.1017). Includes 0.1.1016.
+
+- **CLI updates are tried before they touch your copy** *(agent)*. For a CLI installed with npm, the
+  new release goes into a separate folder and is started there first. A release with no build for
+  your processor, a full disk or a dropped download stops there, and the card says why.
+- **The old version goes back without a download** *(agent)*. The machine copies the CLI aside before
+  replacing it. If the new one does not start, that copy is put back, even offline. After a restart or
+  power cut in the middle of an update, the agent checks the CLI when it starts and repairs it.
+- **Codex from OpenAI's installer updates in one click** *(agent)*. It runs `codex update`. Termdeck
+  used to show an npm command that replaced that copy. pnpm, Bun and Yarn copies now get their own command.
+- **An agent restart waits for a CLI update** *(agent)*. Before, it could end npm halfway.
+- **Asking twice is one update** *(agent)*. A second press follows the update already running, and an
+  update pressed during a chat starts by itself when the chat ends.
+
 ## 0.1.1825 · 2026-12-12
 
 Agent release: **0.1.1015** (npm `termdeck-agent` 1.1.1015). Includes 0.1.1011 to 0.1.1014.

@@ -531,15 +531,26 @@ function engineExe(kind) {
 }
 // The one installer (agent/engine-install.js) for this process; see sharedInstaller.
 let installerSingleton = null;
-const installerHooks = { onInstalled: () => {} };
+const installerHooks = { onInstalled: () => {}, beforeUpdate: () => {} };
 function sharedInstaller() {
   if (installerSingleton || !engineInstallLib || !engineInstallLib.createInstaller) return installerSingleton;
   installerSingleton = engineInstallLib.createInstaller({
     shim: cmdShimSpawn,
     onInstalled: (engine, action) => { try { installerHooks.onInstalled(engine, action); } catch {} },
+    beforeUpdate: (engine) => installerHooks.beforeUpdate(engine),
     // Does the CLI start after an update? Asked of the path resolved afresh.
-    verify: (engine) => { delete engineMemo[engine]; const exe = ENGINES[engine]; return isExeFile(exe) ? runVersion(exe) : null; },
+    // Really started, never the remembered version line: a launcher can be intact
+    // while the program behind it is gone.
+    verify: (engine) => {
+      delete engineMemo[engine];
+      const exe = ENGINES[engine];
+      versionMemo.delete(exe);
+      return isExeFile(exe) ? engineInstallLib.probeVersion(exe) : null;
+    },
+    log: (line) => { try { require('./log').info(line); } catch {} },
   });
+  // An update the last run of this agent never finished is put right first.
+  if (installerSingleton.recover) installerSingleton.recover().catch(() => {});
   return installerSingleton;
 }
 const ENGINES = {};
@@ -3196,6 +3207,17 @@ function makeCapabilities(send, opts = {}) {
       }
     }
   };
+  // Before an update touches the files: the agent's own idle copy of the CLI
+  // (the shared Codex app-server, Grok's stdio child) is stopped. Windows will
+  // not replace a program that is running, and that child lives as long as the
+  // agent, so without this a Codex update there could never finish. Nothing
+  // starts another while the update runs (updateGate).
+  installerHooks.beforeUpdate = async (engine) => {
+    if (engine === 'claude' || !runs || typeof runs.recycle !== 'function' || engineTurnRunning(engine)) return;
+    const had = await Promise.resolve(runs.recycle(engine)).catch(() => false);
+    // The legacy children are killed half a second after the call returns.
+    if (had) await new Promise((res) => { const t = setTimeout(res, process.platform === 'win32' ? 2500 : 800); if (t.unref) t.unref(); });
+  };
   const installer = opts.engineInstaller || sharedInstaller();
   const engineTurnRunning = (engine) => !!(runs && typeof runs.list === 'function'
     && runs.list().some((r) => r.engine === engine && !r.exited && !r.finished && (r.current || r.held)));
@@ -3206,18 +3228,18 @@ function makeCapabilities(send, opts = {}) {
       try { return { data: installer.start(String(payload.engine || '')) }; }
       catch (e) { throw fail(e.message, e.code || null); }
     }
-    // Update the CLI the agent runs to its newest release. Refused while a turn
-    // of that engine is running: a CLI replaced under a turn can end it.
+    // Update the CLI the agent runs to its newest release. While a turn of that
+    // engine is running it waits (a CLI replaced under a turn can end it) and
+    // starts by itself when the turn ends.
     if (m.op === 'update') {
       const engine = String(payload.engine || '');
       if (!installer.update) throw fail('agent is out of date. Update the agent', 'AGENT_OUTDATED');
       if (!engineInstallLib.PACKAGES[engine]) throw fail(`Unknown engine: ${engine}`, 'BAD_ENGINE');
       const exe = ENGINES[engine];
       if (!isExeFile(exe)) throw fail(`${engine} is not installed on this machine`, 'NOT_INSTALLED');
-      if (engineTurnRunning(engine)) throw fail(`A ${engineInstallLib.nameOf(engine)} chat is running on this machine. Update it once the chat finishes.`, 'ENGINE_BUSY');
       // The version now is what goes back if the new release will not start.
       const before = await runVersion(exe).catch(() => null);
-      try { return { data: installer.update(engine, exe, { before }) }; }
+      try { return { data: installer.update(engine, exe, { before, holdWhile: () => engineTurnRunning(engine) }) }; }
       catch (e) { throw fail(e.message, e.code || null); }
     }
     if (m.op === 'status') return { data: installer.status() };
@@ -3889,12 +3911,15 @@ function makeCapabilities(send, opts = {}) {
   }
 
   // "busy" = an engine run is unfinished: a live turn self-update must not cut off.
+  // So is a CLI being installed or updated: restarting the agent kills its npm
+  // halfway, because the service manager ends the whole process tree.
+  const cliBusy = () => !!(installer && typeof installer.busyWith === 'function' && installer.busyWith());
   // `indexPeek`: the dial's catch-up walk, whose { epoch, gen } rides the hello
   // so a master already holding that generation asks nothing (agent.js).
   // `codexNative`: whether Codex turns run on the native harness, which agent.js
   // advertises as the `codexNative` cap (docs/codex-native.md, Cutover).
   // `setDisabledEngines`: the welcome's and the `engines` frame's list (agent.js).
-  return { handle, park, destroy, setDisabledEngines, disabledEngines: () => [...offEngines], roots: ROOTS, busy: () => runs.busy() > 0, engineRuns: () => runs.list(), engineServers: () => runs.servers(), codexNative: () => !!(runs && runs.codexNative && runs.codexHarness), indexPeek: () => (sessionIndex ? sessionIndex.refresh() : Promise.resolve(null)) };
+  return { handle, park, destroy, setDisabledEngines, disabledEngines: () => [...offEngines], roots: ROOTS, busy: () => runs.busy() > 0 || cliBusy(), engineRuns: () => runs.list(), engineServers: () => runs.servers(), codexNative: () => !!(runs && runs.codexNative && runs.codexHarness), indexPeek: () => (sessionIndex ? sessionIndex.refresh() : Promise.resolve(null)) };
 }
 
 // bgLogPathOk is exported for the same reason `confined` is: it is a security

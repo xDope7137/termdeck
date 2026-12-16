@@ -19,7 +19,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { spawn } = require('child_process');
+const { spawn, execFile } = require('child_process');
 
 const PACKAGES = {
   claude: '@anthropic-ai/claude-code',
@@ -37,6 +37,11 @@ const REPLACES = {
 
 const TIMEOUT_MS = 10 * 60 * 1000;
 const TAIL = 4000;
+// An update asked for while a chat runs on that CLI: how often it looks, and how
+// long it waits before saying so.
+const WAIT_POLL_MS = 3000;
+const WAIT_MAX_MS = 2 * 60 * 60 * 1000;
+const RETRY_MS = 2000;
 
 // The folders an engine installed by this machine's npm can land in. launchd
 // starts the agent with PATH=/usr/bin:/bin:/usr/sbin:/sbin, so on a Mac with
@@ -267,30 +272,43 @@ const SELF_UPDATE = {
   claude: { args: ['update'], back: (v) => ['install', v, '--force'] },
   grok: { args: ['update'], back: (v) => ['update', '--version', v] },
 };
+// OpenAI's own installer keeps each release in its own folder under
+// packages/standalone and points `current` at one. `codex update` adds the new
+// folder and moves the link, so going back is moving the link (fileBackup).
+// npm must never be pointed at this copy: `npm install -g` silently takes over
+// its ~/.local/bin/codex link.
+const CODEX_STANDALONE = /^(.*[\\/]packages[\\/]standalone)[\\/]releases[\\/][^\\/]+[\\/]/;
 const NAMES = { claude: 'Claude Code', codex: 'Codex', grok: 'Grok' };
 const nameOf = (engine) => NAMES[engine] || engine;
 
-// The npm prefix that owns `exe` for `pkg`, or null. POSIX: the bin is a link into
-// <prefix>/lib/node_modules/<pkg>. Windows: <prefix>\claude.cmd sits beside
-// <prefix>\node_modules\<pkg>.
+// The npm GLOBAL prefix that owns `exe` for `pkg`, or null. POSIX: the bin is a
+// link into <prefix>/lib/node_modules/<pkg>. Windows: <prefix>\claude.cmd sits
+// beside <prefix>\node_modules\<pkg>. Any other node_modules (pnpm, Bun, Yarn, a
+// project folder) is not npm's: `npm install -g --prefix` there would make a
+// second copy nothing runs and call it an update.
 function npmOwner(exe, pkg, { platform = process.platform, realpath = (f) => fs.realpathSync(f), isDir = isDirectory } = {}) {
-  const p = platform === 'win32' ? path.win32 : path.posix;
-  const dir = p.dirname(exe);
-  if (isDir(p.join(dir, 'node_modules', ...pkg.split('/')))) return { prefix: platform === 'win32' ? dir : (p.basename(dir) === 'bin' ? p.dirname(dir) : dir) };
+  if (platform === 'win32') {
+    const dir = path.win32.dirname(exe);
+    return isDir(path.win32.join(dir, 'node_modules', ...pkg.split('/'))) ? { prefix: dir } : null;
+  }
   let real;
   try { real = realpath(exe); } catch { return null; }
-  const needle = `${p.sep}node_modules${p.sep}${pkg.split('/').join(p.sep)}${p.sep}`;
-  const at = real.indexOf(needle);
-  if (at < 0) return null;
-  const modules = real.slice(0, at);
-  if (platform === 'win32') return { prefix: modules };
-  return { prefix: p.basename(modules) === 'lib' ? p.dirname(modules) : modules };
+  const at = real.indexOf(`/lib/node_modules/${pkg}/`);
+  // pnpm and Bun keep a store of their own, which can sit under a lib folder.
+  return at < 0 || OTHER_MANAGERS.some((m) => m.at.test(real)) ? null : { prefix: real.slice(0, at) || '/' };
 }
+
+// Copies another package manager owns, and the line that updates each.
+const OTHER_MANAGERS = [
+  { at: /[\\/]\.pnpm[\\/]|[\\/]pnpm[\\/](global[\\/]|[^\\/]+$)/i, command: (pkg) => `pnpm add -g ${pkg}@latest` },
+  { at: /[\\/]\.bun[\\/]/i, command: (pkg) => `bun add -g ${pkg}@latest` },
+  { at: /[\\/](\.config[\\/]yarn|\.yarn|Yarn[\\/]Data)[\\/]/i, command: (pkg) => `yarn global add ${pkg}@latest` },
+];
 
 function isDirectory(d) { try { return fs.statSync(d).isDirectory(); } catch { return false; } }
 
 // What an update of `engine` at `exe` would run: { kind: 'npm', prefix } |
-// { kind: 'self', args, back, real } | { kind: 'manual', command, error }.
+// { kind: 'self', args, back, real, root? } | { kind: 'manual', command, error }.
 // `real` is the file behind the launcher now, the binary a roll back runs.
 function updatePlan(engine, exe, opts = {}) {
   const pkg = PACKAGES[engine];
@@ -300,8 +318,11 @@ function updatePlan(engine, exe, opts = {}) {
   let real = exe || '';
   try { real = (opts.realpath || ((f) => fs.realpathSync(f)))(exe); } catch {}
   const brew = /[\\/]Cellar[\\/]([^\\/]+)[\\/]/.exec(real) || /[\\/]Caskroom[\\/]([^\\/]+)[\\/]/.exec(real);
-  if (!brew && SELF_UPDATE[engine]) return { kind: 'self', args: SELF_UPDATE[engine].args, back: SELF_UPDATE[engine].back, real };
-  const command = brew ? `brew upgrade ${brew[1]}` : `npm install -g ${pkg}@latest`;
+  const standalone = engine === 'codex' ? CODEX_STANDALONE.exec(real) : null;
+  if (standalone) return { kind: 'self', args: ['update'], back: null, real, root: standalone[1] };
+  const other = brew ? null : OTHER_MANAGERS.find((m) => m.at.test(real) || m.at.test(exe || ''));
+  if (!brew && !other && SELF_UPDATE[engine]) return { kind: 'self', args: SELF_UPDATE[engine].args, back: SELF_UPDATE[engine].back, real };
+  const command = brew ? `brew upgrade ${brew[1]}` : other ? other.command(pkg) : `npm install -g ${pkg}@latest`;
   return { kind: 'manual', command, error: `This ${nameOf(engine)} was not installed with npm, so it is updated the way it was installed. On the machine, run: ${command}` };
 }
 
@@ -313,17 +334,177 @@ function versionOf(line) {
   return m && SAFE_VERSION.test(m[1]) ? m[1] : null;
 }
 
-// `verify(engine)` resolves the CLI's --version line after an update, or null when
-// it does not start. Without one, an update is taken at npm's word.
-function createInstaller({ spawnFn = spawn, npm = npmCommand, shim = null, onInstalled = () => {}, verify = null, timeoutMs = TIMEOUT_MS, home = os.homedir(), platform = process.platform } = {}) {
+// ── What keeps an update from breaking the machine ───────────────────────────
+// 1. Trial: an npm release is first installed into a folder of its own and
+//    started there. A release with no build for this processor (npm skips a
+//    missing optional package without an error), one that needs a newer system,
+//    a full disk or a dropped download all end here, with the working copy
+//    untouched. Only the exact version that started is then installed for real.
+// 2. Backup: everything the update can replace is copied aside first, so going
+//    back needs no network and no registry.
+// 3. Journal: written before the first file moves and removed after the verdict.
+//    An agent, npm or machine that died in between is put right at the next start
+//    (recover).
+const SPARE_BYTES = 200 * 1024 * 1024;
+const PROBE_MS = 60 * 1000; // a first start can sit behind a virus scan
+const fsp = fs.promises;
+const rmrf = (f) => fsp.rm(f, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+const mb = (n) => `${Math.ceil(n / 1024 / 1024)} MB`;
+
+async function sizeOf(f) {
+  let st;
+  try { st = await fsp.lstat(f); } catch { return 0; }
+  if (!st.isDirectory()) return st.isFile() ? st.size : 0;
+  let n = 0;
+  for (const e of await fsp.readdir(f).catch(() => [])) n += await sizeOf(path.join(f, e));
+  return n;
+}
+
+// Free bytes where `f` is or will be; null when this Node cannot say.
+async function freeAt(f) {
+  if (!fsp.statfs) return null;
+  for (let d = f; ; d = path.dirname(d)) {
+    try { const s = await fsp.statfs(d); return s.bavail * s.bsize; } catch { if (path.dirname(d) === d) return null; }
+  }
+}
+
+// Grok's npm package also installs outside its own folder: its postinstall puts
+// the program in $GROK_HOME/bin and edits config.toml. `npm update` of it is
+// therefore tried with a GROK_HOME of the trial's own, and backed up here too.
+const grokHome = (home) => process.env.GROK_HOME || path.join(home, '.grok');
+function grokPaths(home, platform) {
+  const dir = path.join(grokHome(home), 'bin');
+  const ext = platform === 'win32' ? '.exe' : '';
+  const out = [path.join(grokHome(home), 'config.toml')];
+  for (const n of ['grok', 'gork']) {
+    const f = path.join(dir, n + ext);
+    try { out.push(path.resolve(dir, fs.readlinkSync(f))); } catch {}
+    out.push(f);
+  }
+  return [...new Set(out)];
+}
+
+const packageDir = (prefix, pkg, platform) => path.join(prefix, ...(platform === 'win32' ? [] : ['lib']), 'node_modules', ...pkg.split('/'));
+const binOf = (prefix, name, platform) => (platform === 'win32' ? path.join(prefix, `${name}.cmd`) : path.join(prefix, 'bin', name));
+
+// What an npm install of `engine` into `prefix` can replace.
+function npmPaths(engine, prefix, home, platform) {
+  const out = [packageDir(prefix, PACKAGES[engine], platform)];
+  for (const n of engine === 'grok' ? ['grok', 'gork'] : [engine]) {
+    out.push(...(platform === 'win32' ? ['', '.cmd', '.ps1'].map((x) => path.join(prefix, n + x)) : [path.join(prefix, 'bin', n)]));
+  }
+  return engine === 'grok' ? [...out, ...grokPaths(home, platform)] : out;
+}
+
+// What a CLI's own updater can replace. The release folders themselves are left
+// out: each updater adds a new one and keeps the one before it.
+function selfPaths(engine, exe, plan, home, platform) {
+  const out = engine === 'grok' ? grokPaths(home, platform) : [];
+  if (plan.root) out.push(...['current', 'selection-history', 'auto-update-version'].map((f) => path.join(plan.root, f)));
+  // On Windows Codex's launcher is inside the release folder.
+  let link = false;
+  try { link = fs.lstatSync(exe).isSymbolicLink(); } catch {}
+  if (exe && (link || !plan.root)) out.push(exe);
+  return [...new Set(out)];
+}
+
+// Copies each path into `dir` and says what it was: a link, a file, a folder, or
+// nothing (which goes back to being nothing).
+async function backUp(paths, dir) {
+  await fsp.mkdir(dir, { recursive: true });
+  const entries = [];
+  for (const [i, at] of paths.entries()) {
+    let st = null;
+    try { st = await fsp.lstat(at); } catch (e) { if (e.code !== 'ENOENT' && e.code !== 'ENOTDIR') throw e; }
+    const copy = path.join(dir, String(i));
+    if (!st) entries.push({ at, was: 'none' });
+    else if (st.isSymbolicLink()) entries.push({ at, was: 'link', to: await fsp.readlink(at) });
+    else {
+      await fsp.cp(at, copy, { recursive: true, verbatimSymlinks: true, preserveTimestamps: true, mode: fs.constants.COPYFILE_FICLONE });
+      entries.push({ at, was: st.isDirectory() ? 'dir' : 'file', copy });
+    }
+  }
+  return entries;
+}
+
+async function sameAs(e) {
+  let st = null;
+  try { st = await fsp.lstat(e.at); } catch {}
+  if (e.was === 'none') return !st;
+  if (e.was === 'link') return !!st && st.isSymbolicLink() && (await fsp.readlink(e.at).catch(() => null)) === e.to;
+  return false;
+}
+
+// Puts every path back. The copy is made beside its place first and then swapped
+// in by a rename, so a restore that is itself cut short can be run again.
+async function putBack(entries) {
+  for (const e of entries) {
+    if (await sameAs(e)) continue;
+    if (e.was === 'none') { await rmrf(e.at); continue; }
+    const next = `${e.at}.termdeck-restore`;
+    await rmrf(next);
+    await fsp.mkdir(path.dirname(e.at), { recursive: true });
+    if (e.was === 'link') {
+      const dir = isDirectory(path.resolve(path.dirname(e.at), e.to));
+      await fsp.symlink(e.to, next, dir ? 'junction' : 'file');
+    } else await fsp.cp(e.copy, next, { recursive: true, verbatimSymlinks: true, preserveTimestamps: true });
+    // A folder cannot be renamed over, so the old one is moved out first.
+    if (e.was === 'dir' || process.platform === 'win32') await rmrf(e.at);
+    await fsp.rename(next, e.at);
+  }
+}
+
+// npm moves the old package to a fixed sibling name (.codex-AbC123xy) while it
+// works. One left by an npm that was killed makes every later install fail with
+// ENOTEMPTY, so it goes before an install and after a recovery.
+async function clearNpmLeftovers(dir) {
+  const parent = path.dirname(dir);
+  const name = path.basename(dir);
+  for (const n of await fsp.readdir(parent).catch(() => [])) {
+    if (n.startsWith(`.${name}-`) && /^[A-Za-z0-9_]{8}$/.test(n.slice(name.length + 2))) await rmrf(path.join(parent, n)).catch(() => {});
+  }
+}
+
+// The --version line of a program, asked twice before "does not start" is believed.
+async function probeVersion(exe, { env = process.env, timeoutMs = PROBE_MS } = {}) {
+  const once = () => new Promise((resolve) => {
+    const win = process.platform === 'win32' && /\.(cmd|bat)$/i.test(exe);
+    execFile(win ? `"${exe}"` : exe, ['--version'], { env, timeout: timeoutMs, windowsHide: true, ...(win ? { shell: true } : {}) }, (err, out) => {
+      resolve(err ? null : (String(out || '').trim().split('\n')[0] || '').slice(0, 80) || null);
+    });
+  });
+  return (await once()) || once();
+}
+
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+
+// Ends npm and whatever it started; killing npm alone leaves an install script
+// writing into the folder a restore is about to use.
+function killTree(child, platform) {
+  try {
+    if (child.pid && platform === 'win32') spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }).on('error', () => {});
+    else if (child.pid) process.kill(-child.pid, 'SIGKILL');
+    else child.kill();
+  } catch { try { child.kill('SIGKILL'); } catch {} }
+}
+
+// `verify(engine)` resolves the CLI's --version line after an install or update,
+// asked of the copy the agent would run, or null when it does not start. Without
+// one, an update is taken at npm's word. `probe(exe, { env })` is the same question
+// for the trial copy.
+// `beforeUpdate(engine)` runs (awaited) before an update touches the files, and
+// again before its one retry: the agent stops its own idle copy of the CLI there,
+// since Windows will not replace a program that is running.
+function createInstaller({ spawnFn = spawn, npm = npmCommand, shim = null, onInstalled = () => {}, verify = null, beforeUpdate = null, probe = probeVersion, log = () => {}, work = path.join(process.env.TERMDECK_HOME || path.join(os.homedir(), '.termdeck'), 'cli-update'), timeoutMs = TIMEOUT_MS, home = os.homedir(), platform = process.platform, waitPollMs = WAIT_POLL_MS, waitMaxMs = WAIT_MAX_MS, retryMs = RETRY_MS, recoverPollMs = 1000 } = {}) {
   let current = null; // { engine, child, startedAt, tail }
+  let waiting = null; // { engine, startedAt, timer }: an update that starts when its chat ends
   let last = null;    // { engine, action, ok, error, finishedAt, prefix, version, rolledBack }
 
-  function run(engine, args, done, file0 = null) {
+  function run(engine, args, done, file0 = null, env = null) {
     const exe = file0 || npm();
     let file = exe;
     let argv = args;
-    let opts = { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, npm_config_yes: 'true', npm_config_fund: 'false', npm_config_audit: 'false' } };
+    let opts = { stdio: ['ignore', 'pipe', 'pipe'], detached: platform !== 'win32', env: { ...process.env, npm_config_yes: 'true', npm_config_fund: 'false', npm_config_audit: 'false', CODEX_NON_INTERACTIVE: '1', ...env } };
     if (platform === 'win32' && /\.(cmd|bat)$/i.test(exe) && shim) {
       const s = shim(exe, args);
       file = s.file;
@@ -333,6 +514,9 @@ function createInstaller({ spawnFn = spawn, npm = npmCommand, shim = null, onIns
     let child;
     try { child = spawnFn(file, argv, opts); } catch (e) { return done({ ok: false, text: e.message, code: e.code }); }
     current.child = child;
+    // Best effort: the copies are in the journal already, and an error here would
+    // start a restore while this npm is still writing.
+    if (current.journal) { try { saveJournal({ ...current.journal, pid: child.pid || null }); } catch {} }
     let text = '';
     const take = (d) => {
       text = (text + d).slice(-TAIL);
@@ -340,7 +524,12 @@ function createInstaller({ spawnFn = spawn, npm = npmCommand, shim = null, onIns
     };
     if (child.stdout) child.stdout.on('data', take);
     if (child.stderr) child.stderr.on('data', take);
-    const timer = setTimeout(() => { try { child.kill(); } catch {} take('\nTimed out after 10 minutes.'); }, timeoutMs);
+    const timer = setTimeout(() => {
+      take('\nTimed out after 10 minutes.');
+      killTree(child, platform);
+      const t = setTimeout(() => end({ ok: false, text, code: null }), 10_000);
+      if (t.unref) t.unref();
+    }, timeoutMs);
     if (timer.unref) timer.unref();
     let settled = false;
     const end = (r) => { if (settled) return; settled = true; clearTimeout(timer); done(r); };
@@ -348,9 +537,37 @@ function createInstaller({ spawnFn = spawn, npm = npmCommand, shim = null, onIns
     child.on('exit', (code) => end({ ok: code === 0, text, code }));
   }
 
+  // The journal: what is being replaced and where its copy is. While it exists an
+  // update has touched, or is about to touch, the working CLI.
+  const journalFile = path.join(work, 'journal.json');
+  function saveJournal(j) {
+    if (current) current.journal = j;
+    fs.mkdirSync(work, { recursive: true });
+    fs.writeFileSync(`${journalFile}.tmp`, JSON.stringify(j));
+    fs.renameSync(`${journalFile}.tmp`, journalFile);
+  }
+  function readJournal() {
+    try {
+      const j = JSON.parse(fs.readFileSync(journalFile, 'utf8'));
+      return j && PACKAGES[j.engine] && Array.isArray(j.entries) ? j : null;
+    } catch { return null; }
+  }
+  // Copies `paths` aside and adds them to the journal. Throws when it cannot, and
+  // then nothing may be replaced.
+  async function protect(engine, paths, was) {
+    const had = (current.journal && current.journal.entries) || [];
+    const fresh = paths.filter((f) => !had.some((e) => e.at === f));
+    const entries = await backUp(fresh, path.join(work, 'backup', String(had.length)));
+    saveJournal({ engine, before: was, pid: null, entries: [...had, ...entries] });
+  }
+  // The journal goes first: without it the copies are only leftovers.
+  async function clean() {
+    try { await fsp.rm(journalFile, { force: true }); await rmrf(work); } catch (e) { log(`Could not clear ${work}: ${e.message}`); }
+  }
+
   const whyOf = (engine, r) => {
     const why = String(r.text || '').trim().split('\n').filter(Boolean).slice(-6).join('\n');
-    return r.code === 'ENOENT' ? 'npm was not found on this machine. Install Node.js (it includes npm), then try again.' : (busyFile(r.text) ? `A running ${nameOf(engine)} is holding its files. Wait for its chats to finish, then try again.` : (why || `exited with code ${r.code}`));
+    return r.code === 'ENOENT' ? 'npm was not found on this machine. Install Node.js (it includes npm), then try again.' : (heldOpen(r.text) ? `Another program on this machine is running ${nameOf(engine)} and holding its files (a ${nameOf(engine)} window in a terminal or an editor, say). Close it, then press Update again.` : (why || `exited with code ${r.code}`));
   };
 
   function finish(engine, r, prefix, extra = {}) {
@@ -376,34 +593,71 @@ function createInstaller({ spawnFn = spawn, npm = npmCommand, shim = null, onIns
     try { return await verify(engine); } catch { return null; }
   };
 
-  // After an update: does the CLI still start? If not, and npm owns it, the
-  // version that was there before goes back. The caller's CLI is never left
-  // missing because of a release that will not run here.
-  async function settleUpdate(engine, r, plan, prefix, before) {
+  // `keep`: the old files could not be put back, so their copies stay for the next
+  // try (the next update, or the agent's next start).
+  const done = async (engine, r, prefix, extra = {}) => { if (!extra.keep) await clean(); finish(engine, r, prefix, extra); };
+  const untouched = (engine, error) => done(engine, { ok: false, text: '' }, null, { error: `${error}\nNothing was changed: the ${nameOf(engine)} that was there is still in place.` });
+  const runP = (engine, args, file, env) => new Promise((res) => run(engine, args, res, file, env));
+
+  // After the real files were replaced: does the CLI still start? If not, what was
+  // there goes back: from the copy on this disk, else (npm, or the previous binary
+  // of a self-updating CLI) by installing that version again. The machine is never
+  // left without a working CLI because of a release that will not run on it.
+  // `want` is the --version line the trial copy gave.
+  async function settleUpdate(engine, r, plan, prefix, before, want = null) {
     const now = await ask(engine);
-    if (now === undefined) return finish(engine, r, prefix); // no verifier: npm's word
+    if (now === undefined) return done(engine, r, prefix); // no verifier: npm's word
     if (now) {
-      if (r.ok) return finish(engine, r, prefix, { version: now });
-      return finish(engine, r, prefix, { error: `${whyOf(engine, r)}\nThe version that was there still works.` });
+      if (r.ok && want && now !== want) return done(engine, { ok: false, text: '' }, prefix, { version: now, error: `The new release was installed in ${prefix}, but this machine still runs ${now} from another place. Check which ${engine} comes first on its PATH. The version that was there still works.` });
+      if (r.ok) return done(engine, r, prefix, { version: now });
+      return done(engine, r, prefix, { error: `${whyOf(engine, r)}\nThe version that was there still works.` });
     }
-    const label = `${nameOf(engine)} v${before}`;
-    // npm reinstalls the old version into the same prefix; a self-updating CLI
-    // is asked by its previous binary, which the update left on disk.
+    const label = before ? `${nameOf(engine)} v${before}` : `the ${nameOf(engine)} that was there`;
+    const entries = (current.journal && current.journal.entries) || [];
+    let failed = '';
+    try {
+      await clear(engine);
+      await putBack(entries);
+      const again = await ask(engine);
+      if (again) return done(engine, { ok: false, text: '' }, prefix, { rolledBack: true, version: again, error: `The ${r.ok ? 'new release did not start on this machine' : 'update did not finish'}, so ${label} was put back. Your chats are unaffected.` });
+    } catch (e) { failed = e.message; }
     const oldBin = plan.kind === 'self' && plan.real && isFile(plan.real) ? plan.real : null;
     const by = plan.kind === 'npm'
-      ? { file: null, args: ['install', '-g', '--prefix', plan.prefix, `${PACKAGES[engine]}@${before}`], hand: `npm install -g ${PACKAGES[engine]}@${before}` }
+      ? { file: null, args: ['install', '-g', '--include=optional', '--prefix', plan.prefix, `${PACKAGES[engine]}@${before}`], hand: `npm install -g ${PACKAGES[engine]}@${before}` }
       : oldBin && plan.back ? { file: oldBin, args: plan.back(before), hand: `${oldBin} ${plan.back(before).join(' ')}` } : null;
     if (!before || !by) {
-      return finish(engine, { ok: false, text: r.text, code: r.code }, prefix, {
-        error: `${nameOf(engine)} does not start after the update.${engine === 'claude' ? ' Run claude doctor on the machine.' : ` Run npm install -g ${PACKAGES[engine]} on the machine.`}`,
-      });
+      const hand = engine === 'claude' ? 'claude doctor' : plan.root ? 'codex doctor' : `npm install -g ${PACKAGES[engine]}`;
+      return done(engine, { ok: false, text: '' }, prefix, { error: `${nameOf(engine)} does not start after the update.${failed ? ` Putting the old files back failed: ${failed}.` : ''} Run ${hand} on the machine.`, keep: !!failed });
     }
     current.tail = '';
-    run(engine, by.args, async (back) => {
-      const again = back.ok ? await ask(engine) : null;
-      if (again) return finish(engine, { ok: false, text: '' }, prefix, { rolledBack: true, version: again, error: `The new release did not start on this machine, so ${label} was put back. Your chats are unaffected.` });
-      return finish(engine, { ok: false, text: back.text, code: back.code }, prefix, { error: `The new release did not start, and putting ${label} back failed: ${whyOf(engine, back)}\nRun ${by.hand} on the machine.` });
-    }, by.file);
+    const back = await runP(engine, by.args, by.file);
+    const again = back.ok ? await ask(engine) : null;
+    if (again) return done(engine, { ok: false, text: '' }, prefix, { rolledBack: true, version: again, error: `The new release did not start on this machine, so ${label} was put back. Your chats are unaffected.` });
+    return done(engine, { ok: false, text: '' }, prefix, { error: `The new release did not start, and putting ${label} back failed: ${failed || whyOf(engine, back)}\nRun ${by.hand} on the machine.`, keep: !!failed });
+  }
+
+  // Installs the newest release into a folder of its own and starts it there.
+  // { version, line } when it runs on this machine, else { error }.
+  async function tryOut(engine, prefix) {
+    const stage = path.join(work, 'trial');
+    await rmrf(stage);
+    await fsp.mkdir(platform === 'win32' ? stage : path.join(stage, 'lib'), { recursive: true });
+    // Three copies of it exist for a moment: the trial, the backup, and npm's own.
+    const size = await sizeOf(packageDir(prefix, PACKAGES[engine], platform));
+    for (const [at, need] of [[stage, size * 3 + SPARE_BYTES], [prefix, size + SPARE_BYTES]]) {
+      const free = await freeAt(at);
+      if (free != null && free < need) return { error: `Not enough free disk space to update ${nameOf(engine)} safely: about ${mb(need)} is needed and ${mb(free)} is free.` };
+    }
+    const env = { GROK_HOME: path.join(stage, 'grok-home') };
+    const r = await runP(engine, ['install', '-g', '--include=optional', '--prefix', stage, `${PACKAGES[engine]}@latest`], null, env);
+    if (!r.ok) return { error: whyOf(engine, r) };
+    let version = null;
+    try { version = versionOf(JSON.parse(await fsp.readFile(path.join(packageDir(stage, PACKAGES[engine], platform), 'package.json'), 'utf8')).version); } catch {}
+    if (!version) return { error: 'npm did not install the new release as expected.' };
+    const line = await probe(binOf(stage, engine, platform), { env: { ...process.env, ...env } });
+    if (!line) return { error: `${nameOf(engine)} v${version} was downloaded and tried, but it does not start on this machine (${platform} ${process.arch}). Its build for this machine may be missing or not published yet. Try again later.` };
+    await rmrf(stage);
+    return { version, line };
   }
 
   // Updates the copy at `exe` (updatePlan). Throws MANUAL_UPDATE, with the
@@ -420,34 +674,140 @@ function createInstaller({ spawnFn = spawn, npm = npmCommand, shim = null, onIns
     });
   }
 
+  const heldOpen = (text) => busyFile(text) || (platform === 'win32' && permissionDenied(text));
+  const clear = async (engine) => {
+    if (!beforeUpdate) return;
+    try { await beforeUpdate(engine); } catch {}
+  };
+
   // `before` is the version line the CLI gave before the update (the roll back
   // target). Only a plain version from it is ever handed to npm.
-  function update(engine, exe, { before = null } = {}) {
+  // Asking twice is one update: a second ask for the engine being updated (or
+  // waiting to be) joins it. `holdWhile()` is true while a chat on that CLI is
+  // running; the update then waits for it and starts by itself.
+  function update(engine, exe, { before = null, holdWhile = null } = {}) {
     if (!PACKAGES[engine]) throw Object.assign(new Error(`Unknown engine: ${engine}`), { code: 'BAD_ENGINE' });
-    if (current) throw Object.assign(new Error(`Already ${current.action === 'update' ? 'updating' : 'installing'} ${current.engine}`), { code: 'BUSY' });
+    if (current && current.engine === engine && current.action === 'update') return { started: true, engine, action: 'update', joined: true };
+    if (waiting && waiting.engine === engine) return { started: true, engine, action: 'update', joined: true, waiting: 'chat' };
+    if (current) throw Object.assign(new Error(`${nameOf(current.engine)} is being ${current.action === 'update' ? 'updated' : 'installed'} on this machine. ${nameOf(engine)} can be updated when that finishes.`), { code: 'BUSY' });
+    if (waiting) throw Object.assign(new Error(`${nameOf(waiting.engine)} is waiting to update on this machine. ${nameOf(engine)} can be updated when that finishes.`), { code: 'BUSY' });
     const plan = updatePlan(engine, exe, { platform });
     if (plan.kind === 'manual') throw Object.assign(new Error(plan.error), { code: 'MANUAL_UPDATE' });
-    const was = versionOf(before);
-    current = { engine, action: 'update', child: null, startedAt: Date.now(), tail: '' };
+    const held = () => { try { return !!(holdWhile && holdWhile()); } catch { return false; } };
+    if (!held()) return begin(engine, exe, plan, before);
+    const startedAt = Date.now();
     last = null;
-    const settle = (r, prefix) => settleUpdate(engine, r, plan, prefix, was).catch((e) => finish(engine, { ok: false, text: e.message }, prefix));
-    const go = () => {
-      if (plan.kind === 'self') return run(engine, plan.args, (r) => settle(r, null), exe); // a .cmd goes through the shim in run()
-      const pkg = `${PACKAGES[engine]}@latest`;
-      run(engine, ['install', '-g', '--prefix', plan.prefix, pkg], (r) => {
-        if (r.ok || platform === 'win32' || !permissionDenied(r.text)) return settle(r, plan.prefix);
-        // A prefix this user cannot write (a distro Node under /usr): the new copy
-        // goes to ~/.local, whose bin the resolver reads before PATH.
-        const prefix = path.join(home, '.local');
-        current.tail = '';
-        run(engine, ['install', '-g', '--prefix', prefix, pkg], (r2) => settle(r2, prefix));
-      });
-    };
+    const timer = setInterval(() => {
+      if (current) return; // an install of another CLI: after it
+      if (held()) {
+        if (Date.now() - startedAt < waitMaxMs) return;
+        clearInterval(timer);
+        waiting = null;
+        last = { engine, action: 'update', ok: false, error: `A ${nameOf(engine)} chat was running the whole time, so the update did not start. Press Update again when it finishes.`, finishedAt: Date.now(), prefix: null, version: null, rolledBack: false };
+        return;
+      }
+      clearInterval(timer);
+      waiting = null;
+      begin(engine, exe, plan, before);
+    }, waitPollMs);
+    if (timer.unref) timer.unref();
+    waiting = { engine, startedAt, timer };
+    return { started: true, engine, action: 'update', waiting: 'chat' };
+  }
+
+  function begin(engine, exe, plan, before) {
+    current = { engine, action: 'update', child: null, startedAt: Date.now(), tail: '', journal: null };
+    last = null;
+    carryOut(engine, exe, plan, versionOf(before)).catch((e) => {
+      // Nothing above is expected to throw. With a journal the files may have
+      // moved, so the CLI is asked, and put back if it does not answer.
+      const r = { ok: false, text: e.message };
+      if (!current.journal) return untouched(engine, e.message);
+      return settleUpdate(engine, r, plan, null, versionOf(before));
+    }).catch((e) => finish(engine, { ok: false, text: e.message }));
+    return { started: true, engine, action: 'update' };
+  }
+
+  async function carryOut(engine, exe, plan, was) {
+    // Copies from an update that could not be undone are the only good ones.
+    const left = readJournal();
+    if (left && !(await ask(left.engine))) {
+      try { await putBack(left.entries); } catch (e) { return finish(engine, { ok: false, text: `The files of an earlier ${nameOf(left.engine)} update could not be put back, so nothing was updated: ${e.message}. They are kept in ${work}.` }); }
+    }
+    await clean();
+    let trial = null;
+    if (plan.kind === 'npm') {
+      trial = await tryOut(engine, plan.prefix);
+      if (trial.error) return untouched(engine, trial.error);
+      current.tail = '';
+    }
+    await clear(engine);
+    try {
+      await protect(engine, plan.kind === 'npm' ? npmPaths(engine, plan.prefix, home, platform) : selfPaths(engine, exe, plan, home, platform), was);
+    } catch (e) { return untouched(engine, `The current ${nameOf(engine)} could not be copied aside first: ${e.message}.`); }
     // As for an install: a package that owns the same command (the community
     // grok-cli) makes npm refuse to link the new one, and Grok's own updater
     // installs through npm too (seen on a real machine: EEXIST ~/.local/bin/grok).
-    removeReplaced(engine, go);
-    return { started: true, engine, action: 'update' };
+    await new Promise((res) => removeReplaced(engine, res));
+
+    const into = async (prefix) => {
+      await clearNpmLeftovers(packageDir(prefix, PACKAGES[engine], platform));
+      return runP(engine, ['install', '-g', '--include=optional', '--prefix', prefix, `${PACKAGES[engine]}@${trial.version}`]);
+    };
+    let prefix = plan.kind === 'npm' ? plan.prefix : null;
+    const go = async () => {
+      if (plan.kind === 'self') return runP(engine, plan.args, exe); // a .cmd goes through the shim in run()
+      const r = await into(plan.prefix);
+      if (r.ok || platform === 'win32' || !permissionDenied(r.text)) return r;
+      // A prefix this user cannot write (a distro Node under /usr): the new copy
+      // goes to ~/.local, whose bin the resolver reads before PATH.
+      prefix = path.join(home, '.local');
+      await protect(engine, npmPaths(engine, prefix, home, platform), was);
+      current.tail = '';
+      return into(prefix);
+    };
+    let r = await go();
+    // Files held open (Windows): the agent's own copy may have started again
+    // meanwhile, so it is stopped once more and the update runs a second time.
+    if (!r.ok && heldOpen(r.text)) {
+      current.tail = '';
+      await clear(engine);
+      await new Promise((res) => setTimeout(res, retryMs));
+      r = await go();
+    }
+    return settleUpdate(engine, r, plan, prefix, was, trial && trial.line);
+  }
+
+  // Once, when the agent starts: an update the last run never finished. The CLI is
+  // asked first; only one that does not start is put back from its copy. Held as
+  // an update in progress, so no chat starts on it meanwhile.
+  async function recover() {
+    if (current) return false;
+    const j = readJournal();
+    if (!j) return false; // a trial left behind is cleared by the next update
+    const engine = j.engine;
+    current = { engine, action: 'update', child: null, startedAt: Date.now(), tail: '', journal: j };
+    try {
+      // An npm that outlived the agent is left to finish. Bounded: the number may
+      // belong to another program by now.
+      for (let i = 0; i < 120 && j.pid && alive(j.pid); i += 1) await new Promise((res) => setTimeout(res, recoverPollMs));
+      const now = await ask(engine);
+      if (now) {
+        log(`The ${nameOf(engine)} update was cut short, and ${now} starts, so it is kept.`);
+        await done(engine, { ok: true, text: '' }, null, { version: now });
+        return true;
+      }
+      for (const e of j.entries) if (e.was === 'dir') await clearNpmLeftovers(e.at);
+      await putBack(j.entries);
+      const again = await ask(engine);
+      log(again ? `The ${nameOf(engine)} update was cut short and left it not starting, so ${again} was put back.` : `The ${nameOf(engine)} update was cut short. Its old files are back, but it does not start.`);
+      await done(engine, { ok: false, text: '' }, null, { rolledBack: !!again, version: again, error: again ? `The update was cut short (the machine or its agent stopped), so ${again} was put back. Press Update to try again.` : `The update was cut short and ${nameOf(engine)} does not start. Reinstall it on the machine.` });
+    } catch (e) {
+      // The journal stays, so the next start tries again.
+      log(`Could not put ${nameOf(engine)} back after an update that was cut short: ${e.message}`);
+      finish(engine, { ok: false, text: `The update was cut short and the old files could not be put back: ${e.message}` });
+    }
+    return true;
   }
 
   // The engine being installed or updated right now, or null. A chat does not
@@ -457,14 +817,22 @@ function createInstaller({ spawnFn = spawn, npm = npmCommand, shim = null, onIns
   function start(engine) {
     const pkg = PACKAGES[engine];
     if (!pkg) throw Object.assign(new Error(`Unknown engine: ${engine}`), { code: 'BAD_ENGINE' });
-    if (current) throw Object.assign(new Error(`Already installing ${current.engine}`), { code: 'BUSY' });
+    if (current && current.engine === engine && current.action === 'install') return { started: true, engine, joined: true };
+    if (current) throw Object.assign(new Error(`${nameOf(current.engine)} is being ${current.action === 'update' ? 'updated' : 'installed'} on this machine. Try again when that finishes.`), { code: 'BUSY' });
     current = { engine, action: 'install', child: null, startedAt: Date.now(), tail: '' };
     last = null;
-    const install = () => run(engine, ['install', '-g', pkg], (r) => {
-      if (r.ok || platform === 'win32' || !permissionDenied(r.text)) return finish(engine, r);
+    // npm says nothing when a package's program for this processor is missing, so
+    // an install is only called done once the CLI starts.
+    const settle = async (r, prefix) => {
+      const now = r.ok ? await ask(engine) : undefined;
+      if (now !== null) return finish(engine, r, prefix, { version: now || null });
+      return finish(engine, { ok: false, text: '' }, prefix, { error: `npm finished, but ${nameOf(engine)} does not start on this machine (${platform} ${process.arch}). Run ${engine} --version there to see why.` });
+    };
+    const install = () => run(engine, ['install', '-g', '--include=optional', pkg], (r) => {
+      if (r.ok || platform === 'win32' || !permissionDenied(r.text)) return settle(r);
       const prefix = path.join(home, '.local');
       current.tail = '';
-      run(engine, ['install', '-g', '--prefix', prefix, pkg], (r2) => finish(engine, r2, prefix));
+      run(engine, ['install', '-g', '--include=optional', '--prefix', prefix, pkg], (r2) => settle(r2, prefix));
     });
     removeReplaced(engine, install);
     return { started: true, engine };
@@ -472,13 +840,14 @@ function createInstaller({ spawnFn = spawn, npm = npmCommand, shim = null, onIns
 
   function status() {
     if (current) return { inProgress: true, engine: current.engine, action: current.action, startedAt: current.startedAt, tail: current.tail.slice(-800) };
+    if (waiting) return { inProgress: true, engine: waiting.engine, action: 'update', waiting: 'chat', startedAt: waiting.startedAt, tail: '' };
     return { inProgress: false, ...(last ? { engine: last.engine, action: last.action, result: { ok: last.ok, error: last.error, prefix: last.prefix, version: last.version, rolledBack: last.rolledBack } } : {}) };
   }
 
-  return { start, update, status, busyWith };
+  return { start, update, status, busyWith, recover };
 }
 
 // Windows will not replace a program that is running (a Codex app-server, say).
 const busyFile = (text) => /\bEBUSY\b|resource busy or locked/i.test(String(text || ''));
 
-module.exports = { nameOf, PACKAGES, REPLACES, binDirs, widenPath, usableDirs, shellDirs, createFinder, createInstaller, updatePlan, npmOwner, versionOf };
+module.exports = { nameOf, PACKAGES, REPLACES, binDirs, widenPath, usableDirs, shellDirs, createFinder, createInstaller, updatePlan, npmOwner, versionOf, probeVersion };
