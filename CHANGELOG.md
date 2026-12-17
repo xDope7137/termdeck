@@ -4,6 +4,19 @@ Termdeck ships continuously: 1,110 production deploys in the first 146 days. Thi
 curated version: the changes a user would notice, newest first. Agents self-update, so
 anything marked *(agent)* reaches connected machines on its own.
 
+## 0.1.1847 · 2026-12-17
+
+Agent release: **0.1.1019** (npm `termdeck-agent` 1.1.1019). Includes 0.1.1018.
+
+- **Adding an account no longer switches to it** *(agent)*. When a machine is already signed in, a new
+  Claude, ChatGPT or Google login is saved beside it and the machine stays on the account it was using.
+  Chats running there carry on. Press Switch when you want the new one. Signing in again to the same
+  account still replaces its login, and a machine with no login yet uses the first one straight away.
+- **Esc stops a running turn**. With the composer focused and nothing open over it, Esc stops the
+  reply, as it does in the CLI.
+- **Command palette fixes**. Key hints show Cmd on a Mac, Stop shows its key, Copy session id says
+  whether it worked, and Keyboard shortcuts is one search away.
+
 ## 0.1.1843 · 2026-12-16
 
 Agent release: **0.1.1017** (npm `termdeck-agent` 1.1.1017). Includes 0.1.1016.

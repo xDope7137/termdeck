@@ -147,9 +147,12 @@ function slugFor(orgId, email) {
 // exact source of truth the CLI itself trusts instead of re-deriving identity
 // from the OAuth profile endpoint (which agent/limits.js already does, for a
 // different purpose — usage %, not switching).
-function authStatus() {
+// `configDir` asks about a login kept somewhere other than the live config: the
+// private folder an Add account signs into (see startLogin).
+function authStatus(configDir = null) {
+  const env = configDir ? { env: { ...process.env, CLAUDE_CONFIG_DIR: configDir } } : {};
   return new Promise((resolve) => {
-    execFile(claudeCmd(), ['auth', 'status', '--json'], { timeout: 10_000, ...shimOpts() }, (err, stdout) => {
+    execFile(claudeCmd(), ['auth', 'status', '--json'], { timeout: 10_000, ...env, ...shimOpts() }, (err, stdout) => {
       if (err) return resolve({ loggedIn: false });
       try {
         resolve(JSON.parse(stdout));
@@ -879,6 +882,84 @@ function normalizeLoginCode(raw) {
   return s;
 }
 
+// ── Adding an account never moves the machine onto it ────────────────────────
+// `claude auth login` against the live config overwrites the signed-in login the
+// moment it succeeds, and every Claude process on the machine reads that file
+// when it next refreshes. So pressing Add account while chats were running put
+// those chats (and every chat started after) on the NEW account, and a person
+// adding a second login for later found the machine had already switched.
+//
+// When the machine already has a login, the sign-in runs in a private config
+// folder instead (CLAUDE_CONFIG_DIR, which `auth login` honours for both the
+// tokens and the identity file). The result is saved as a snapshot and the folder
+// is deleted; the live login is never written. Switching stays the explicit act
+// it is everywhere else, with its busy check. Two exceptions go live as before:
+// nothing signed in at all (there is nothing to keep), and signing in again to
+// the account that IS live (the Fix sign-in path, a dead token being replaced by
+// a good one for the same account). macOS keeps Claude's tokens in the keychain,
+// not a file this module can read from a private folder, so it keeps the old path.
+const LOGIN_DIR_PREFIX = 'claude-login-';
+function loginScratchRoot() {
+  const dir = path.join(os.homedir(), '.termdeck');
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+// A folder left behind by an agent that died mid sign-in. Only called when no
+// login is running, so nothing in use can match.
+function sweepLoginDirs() {
+  try {
+    const root = loginScratchRoot();
+    for (const f of fs.readdirSync(root)) {
+      if (f.startsWith(LOGIN_DIR_PREFIX)) fs.rmSync(path.join(root, f), { recursive: true, force: true });
+    }
+  } catch {}
+}
+function signInPrivately({ platform = process.platform } = {}) {
+  if (platform === 'darwin') return false;
+  const who = readOAuthAccount();
+  return Boolean(readLiveCredentials() && who && who.organizationUuid);
+}
+
+// The private folder's login, saved as a snapshot. Goes live only when it is the
+// account the machine is already on (see above).
+async function adoptPrivateLogin(dir) {
+  let raw = null;
+  try {
+    raw = fs.readFileSync(path.join(dir, '.credentials.json'), 'utf8');
+  } catch {}
+  if (!raw) throw new Error('The sign-in finished but left no login behind to save. Try again.');
+  let who = null;
+  try {
+    who = JSON.parse(fs.readFileSync(path.join(dir, '.claude.json'), 'utf8')).oauthAccount || null;
+  } catch {}
+  const status = await authStatus(dir);
+  const orgId = (status.loggedIn && status.orgId) || (who && who.organizationUuid) || null;
+  if (!orgId) throw new Error('The sign-in finished but Claude Code did not say which account it was. Try again.');
+  let subscriptionType = (status.loggedIn && status.subscriptionType) || null;
+  try {
+    subscriptionType = subscriptionType || (JSON.parse(raw).claudeAiOauth || {}).subscriptionType || null;
+  } catch {}
+  const entry = {
+    orgId,
+    email: (status.loggedIn && status.email) || (who && who.emailAddress) || null,
+    orgName: (status.loggedIn && status.orgName) || (who && who.organizationName) || null,
+    subscriptionType,
+    savedAt: Date.now(),
+    credentials: raw,
+    oauthAccount: who,
+  };
+  const live = readOAuthAccount();
+  const same = Boolean(live && live.organizationUuid === orgId);
+  if (same) {
+    atomicWrite(credentialsPath(), raw);
+    if (who) writeOAuthAccount(who);
+    hooks.invalidateModels();
+    hooks.invalidateClaude();
+  }
+  atomicWrite(path.join(accountsDir(), `${slugFor(entry.orgId, entry.email)}.json`), JSON.stringify(entry, null, 2));
+  return publicEntry(entry, same);
+}
+
 function startLogin({ email } = {}) {
   if (loginChild) throw new Error('A login is already in progress');
   if (!claudeInstalled()) throw Object.assign(new Error(NOT_INSTALLED), { code: 'NOT_INSTALLED' });
@@ -904,9 +985,12 @@ function startLogin({ email } = {}) {
   loginCodeError = null;
   loginCancelled = false;
   loginResult = null;
+  sweepLoginDirs();
+  const privateDir = signInPrivately() ? fs.mkdtempSync(path.join(loginScratchRoot(), LOGIN_DIR_PREFIX)) : null;
+  const loginEnv = { ...process.env, ...NO_BROWSER, ...(privateDir ? { CLAUDE_CONFIG_DIR: privateDir } : {}) };
   // The one spawn in this file that must reach the CLI directly — see signInSpawn.
   let route = signInSpawn();
-  let child = spawn(route.cmd, [...route.prefix, ...args], { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, ...NO_BROWSER }, ...route.opts });
+  let child = spawn(route.cmd, [...route.prefix, ...args], { stdio: ['pipe', 'pipe', 'pipe'], env: loginEnv, ...route.opts });
   loginVia = route.via;
   loginChild = child;
   let out = '';
@@ -943,6 +1027,11 @@ function startLogin({ email } = {}) {
     loginRearm = null;
     loginExpiresAt = 0;
     loginResult = result;
+    if (privateDir) {
+      try {
+        fs.rmSync(privateDir, { recursive: true, force: true });
+      } catch {}
+    }
   };
   // A route we CHOSE can be wrong about this box — the shim bypass names a
   // binary out of a batch file, and a machine is allowed to disagree. When that
@@ -960,6 +1049,7 @@ function startLogin({ email } = {}) {
       if (loginCancelled) return settle({ ok: false, cancelled: true });
       if (code !== 0) return settle({ ok: false, error: loginFailureFrom(out) || `login exited with code ${code}` });
       try {
+        if (privateDir) return settle({ ok: true, account: await adoptPrivateLogin(privateDir) });
         const account = await saveCurrentAccount();
         hooks.invalidateModels();
         hooks.invalidateClaude();
@@ -974,7 +1064,7 @@ function startLogin({ email } = {}) {
         retried = true;
         loginVia = 'shell';
         try {
-          child = spawn(claudeCmd(), args, { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, ...NO_BROWSER }, ...shimOpts() });
+          child = spawn(claudeCmd(), args, { stdio: ['pipe', 'pipe', 'pipe'], env: loginEnv, ...shimOpts() });
         } catch (e) {
           return settle({ ok: false, error: e.message });
         }
@@ -1147,6 +1237,55 @@ if (require.main === module) {
     assert.strictEqual(CODE_REJECTED.test('Paste code here if prompted > '), false, 'and the prompt itself is not');
     assert.throws(() => submitLoginCode('abc'), /expired/, 'a code with no login behind it says so in words a person can act on');
 
-    console.log('✓ accounts self-check: switch verification + expired-login + oauth-probe + paste-code predicates hold');
+    // Add account on a machine that already has a login signs in PRIVATELY and
+    // leaves the live login alone; the same account signed in again goes live.
+    // A throwaway HOME and config dir, so nothing real is read or written.
+    if (process.platform !== 'win32') {
+      const home = fs.mkdtempSync(path.join(os.tmpdir(), 'td-add-'));
+      const live = path.join(home, '.claude');
+      const priv = path.join(home, 'private');
+      fs.mkdirSync(live);
+      fs.mkdirSync(priv);
+      const was = { HOME: process.env.HOME, CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR };
+      process.env.HOME = home;
+      process.env.CLAUDE_CONFIG_DIR = live;
+      const oauth = (org) => ({ organizationUuid: org, emailAddress: `${org}@example.com`, organizationName: org });
+      const credsFor = (org) => JSON.stringify({ claudeAiOauth: { accessToken: `at-${org}`, refreshToken: `rt-${org}`, subscriptionType: 'max' } });
+      setClaudeExe(path.join(home, 'no-claude-here')); // authStatus fails, identity comes from the file
+      try {
+        assert.strictEqual(signInPrivately({ platform: 'linux' }), false, 'nothing signed in = the first login goes live');
+        fs.writeFileSync(path.join(live, '.credentials.json'), credsFor('A'));
+        fs.writeFileSync(path.join(live, '.claude.json'), JSON.stringify({ oauthAccount: oauth('A') }));
+        assert.strictEqual(signInPrivately({ platform: 'linux' }), true, 'a live login = sign in privately');
+        assert.strictEqual(signInPrivately({ platform: 'darwin' }), false, 'macOS keychain keeps the old path');
+
+        fs.writeFileSync(path.join(priv, '.credentials.json'), credsFor('B'));
+        fs.writeFileSync(path.join(priv, '.claude.json'), JSON.stringify({ oauthAccount: oauth('B') }));
+        const added = await adoptPrivateLogin(priv);
+        assert.strictEqual(added.orgId, 'B', 'the new account is saved');
+        assert.strictEqual(added.active, false, 'and is not active');
+        assert.strictEqual(readLiveCredentials(), credsFor('A'), 'the live tokens are untouched');
+        assert.strictEqual(readOAuthAccount().organizationUuid, 'A', 'and so is the live identity');
+        assert.ok(readSavedEntries().some((e) => e.orgId === 'B' && e.credentials === credsFor('B')), 'the snapshot holds the new tokens');
+
+        const fresh = JSON.stringify({ claudeAiOauth: { accessToken: 'at-A2', refreshToken: 'rt-A2' } });
+        fs.writeFileSync(path.join(priv, '.credentials.json'), fresh);
+        fs.writeFileSync(path.join(priv, '.claude.json'), JSON.stringify({ oauthAccount: oauth('A') }));
+        const again = await adoptPrivateLogin(priv);
+        assert.strictEqual(again.active, true, 'signing in again to the live account replaces it');
+        assert.strictEqual(readLiveCredentials(), fresh, 'with the fresh tokens');
+
+        fs.rmSync(path.join(priv, '.credentials.json'));
+        await assert.rejects(adoptPrivateLogin(priv), /no login behind/, 'a sign-in that left nothing says so');
+      } finally {
+        setClaudeExe(beforeSet);
+        process.env.HOME = was.HOME;
+        if (was.CLAUDE_CONFIG_DIR === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+        else process.env.CLAUDE_CONFIG_DIR = was.CLAUDE_CONFIG_DIR;
+        fs.rmSync(home, { recursive: true, force: true });
+      }
+    }
+
+    console.log('✓ accounts self-check: switch verification + expired-login + oauth-probe + paste-code + private-add predicates hold');
   })();
 }

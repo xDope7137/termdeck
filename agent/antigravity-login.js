@@ -243,6 +243,43 @@ function noteSignedIn() {
   } catch {}
 }
 
+// ── Adding an account never moves the machine onto it ────────────────────────
+// The sign-in writes the new login over the live token file, and the success
+// hook then recycled every agy child, so pressing Add account ended the running
+// Antigravity chats and put the machine on the account being added. When the
+// machine already has a saved-able login, the sign-in runs under a private HOME
+// instead (agy reads and writes only $HOME/.gemini, the same trick usageHomeFor
+// uses), the result is saved and the folder deleted. Nothing live is written and
+// nothing is recycled. Signing in again to the live account still replaces it.
+// Same rule as lib/accounts.js; read its note.
+const LOGIN_DIR_PREFIX = 'agy-login-';
+function sweepLoginDirs() {
+  try {
+    const root = stateDir();
+    for (const f of fs.readdirSync(root)) {
+      if (f.startsWith(LOGIN_DIR_PREFIX)) fs.rmSync(path.join(root, f), { recursive: true, force: true });
+    }
+  } catch {}
+}
+
+// The private HOME's login, saved. Goes live only for the account already live.
+function adoptPrivateLogin(privateHome, { home = os.homedir() } = {}) {
+  const raw = readLive(privateHome);
+  const ident = raw ? accountIdentity(raw) : null;
+  if (!ident) throw new Error('The sign-in finished but left no login behind to save. Try again.');
+  const live = accountIdentity(readLive(home) || '');
+  const same = Boolean(live && live.orgId === ident.orgId);
+  const entry = { ...ident, savedAt: Date.now(), credentials: raw };
+  if (same) {
+    atomicWrite(tokenPath(home), raw);
+    noteSignedIn();
+    try { hooks.onSignedIn(); } catch {}
+  }
+  writeEntry(entry);
+  optIn();
+  return publicEntry(entry, same);
+}
+
 function startLogin({ spawnFn = spawn, home = os.homedir() } = {}) {
   if (child) throw new Error('A login is already in progress');
   const exe = agyExe();
@@ -260,7 +297,16 @@ function startLogin({ spawnFn = spawn, home = os.homedir() } = {}) {
   // saved. The login it replaces is saved first, so adding an account never
   // loses the one the machine was on.
   try { if (fileIsStore() && readLive(home)) saveCurrentAccount({ home }); } catch {}
+  sweepLoginDirs();
+  let privateHome = null;
+  try {
+    if (fileIsStore() && accountIdentity(readLive(home) || '')) {
+      fs.mkdirSync(stateDir(), { recursive: true });
+      privateHome = fs.mkdtempSync(path.join(stateDir(), LOGIN_DIR_PREFIX));
+    }
+  } catch {}
   const env = agyEnv({ ...process.env, BROWSER: 'termdeck-no-browser' }, { forceFile: true });
+  if (privateHome) Object.assign(env, { HOME: privateHome, USERPROFILE: privateHome, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' });
   delete env.DISPLAY;
   delete env.WAYLAND_DISPLAY;
   const c = spawnFn(exe, ['acp', '--login'], { stdio: ['pipe', 'pipe', 'pipe'], env, cwd: home, windowsHide: true });
@@ -288,6 +334,7 @@ function startLogin({ spawnFn = spawn, home = os.homedir() } = {}) {
     rearm = null;
     expiresAt = 0;
     result = r;
+    if (privateHome) { try { fs.rmSync(privateHome, { recursive: true, force: true }); } catch {} }
   };
   c.stdout.on('data', onData);
   c.stderr.on('data', onData);
@@ -295,6 +342,14 @@ function startLogin({ spawnFn = spawn, home = os.homedir() } = {}) {
   c.on('exit', (code) => {
     if (cancelled) return settle({ ok: false, cancelled: true });
     if (code !== 0) return settle({ ok: false, error: loginFailureFrom(raw) || `agy exited with code ${code}` });
+    if (privateHome) {
+      try {
+        const account = adoptPrivateLogin(privateHome, { home });
+        return settle({ ok: true, account: { email: account.email, orgId: account.orgId, active: account.active } });
+      } catch (err) {
+        return settle({ ok: false, error: String((err && err.message) || err) });
+      }
+    }
     optIn();
     noteSignedIn();
     let saved = null;

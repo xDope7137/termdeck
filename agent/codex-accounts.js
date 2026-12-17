@@ -739,26 +739,89 @@ function startNativeLogin() {
   });
 }
 
+// ── Adding an account never moves the machine onto it ────────────────────────
+// Both flows below end with the NEW login in auth.json, and the native one also
+// puts the shared app-server on it at once, so every Codex chat on the machine
+// moved to the account being added. When the machine already has a login, the
+// device flow runs in a private CODEX_HOME instead: the result is saved as a
+// snapshot, the folder deleted, and the live login and the running server are
+// never touched. Switching stays the explicit act with its busy check. Signing in
+// again to the live account (Fix sign-in) still replaces the live login. Same
+// rule as lib/accounts.js; read its note.
+const LOGIN_DIR_PREFIX = 'codex-login-';
+function loginScratchRoot() {
+  const dir = path.join(os.homedir(), '.termdeck');
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+function sweepLoginDirs() {
+  try {
+    const root = loginScratchRoot();
+    for (const f of fs.readdirSync(root)) {
+      if (f.startsWith(LOGIN_DIR_PREFIX)) fs.rmSync(path.join(root, f), { recursive: true, force: true });
+    }
+  } catch {}
+}
+
+// The private folder's login, saved. Goes live only for the account already live.
+function adoptPrivateLogin(dir) {
+  let raw = null;
+  try {
+    raw = fs.readFileSync(path.join(dir, 'auth.json'), 'utf8');
+  } catch {}
+  const ident = raw ? identityFrom(raw) : null;
+  if (!ident) throw new Error('The sign-in finished but left no login behind to save. Try again.');
+  const live = identityFrom(readLiveCredentials() || '');
+  const same = Boolean(live && live.orgId === ident.orgId);
+  const entry = { ...ident, savedAt: Date.now(), credentials: raw };
+  if (same) {
+    atomicWrite(credentialsPath(), raw);
+    hooks.invalidateModels();
+    hooks.reloadCodex();
+  }
+  writeEntry(entry);
+  return publicEntry(entry, same);
+}
+
 function startLogin() {
   if (loginChild || loginFlow) throw new Error('A login is already in progress');
   loginUrl = null;
   loginUserCode = null;
   loginCancelled = false;
   loginResult = null;
+  sweepLoginDirs();
+  // A machine with a login adds the next one privately (see above). The CLI is
+  // the only flow that can be pointed at another CODEX_HOME; where it cannot be
+  // driven (a Windows .cmd shim) the native flow below is still better than none.
+  const hasLogin = Boolean(identityFrom(readLiveCredentials() || ''));
+  if (hasLogin && interactiveSpawn(codexExe()).via !== 'shell') return startCliLogin(fs.mkdtempSync(path.join(loginScratchRoot(), LOGIN_DIR_PREFIX)));
   // The device code is the only flow the protocol offers that fits a browser on
   // another device: `chatgpt` is the localhost:1455 callback (useless remotely,
   // the same trap as plain `codex login`), `apiKey` would put a key on the wire,
   // and `chatgptAuthTokens` is for hosts that run their own OAuth. Needs the
   // notification half, since that is how the flow says it finished.
   if (native && native.onNotification) return startNativeLogin();
-  const prevCred = snapshotOutgoing();
+  return startCliLogin(null);
+}
+
+// `privateHome`: sign in inside that CODEX_HOME and save the result, leaving the
+// live login alone. null: the old shape, the live auth.json is the target.
+function startCliLogin(privateHome) {
+  // Snapshotted either way: the private path does not overwrite the live login,
+  // but saving it here keeps the account list complete for a later Switch back.
+  const outgoing = snapshotOutgoing();
+  const prevCred = privateHome ? null : outgoing;
   // The device flow hands its code to the PERSON rather than reading one back,
   // so this half never hung the way Claude's paste step did — but the code and
   // the URL still have to reach us THROUGH that same cmd.exe hop, which is the
   // one that held Claude's prompt line and never let it go. Same route, same
   // reasons (lib/which.js interactiveSpawn).
   const route = interactiveSpawn(codexExe());
-  const child = spawn(route.cmd, [...route.prefix, 'login', '--device-auth'], { stdio: ['pipe', 'pipe', 'pipe'], ...route.opts });
+  // A private home has no config.toml, so say where the login goes: a keyring
+  // entry could not be read back out of it.
+  const args = privateHome ? ['-c', 'cli_auth_credentials_store=file', 'login', '--device-auth'] : ['login', '--device-auth'];
+  const opts = privateHome ? { ...route.opts, env: { ...process.env, CODEX_HOME: privateHome } } : route.opts;
+  const child = spawn(route.cmd, [...route.prefix, ...args], { stdio: ['pipe', 'pipe', 'pipe'], ...opts });
   loginChild = child;
   let out = '';
   const onData = (chunk) => {
@@ -783,6 +846,11 @@ function startLogin() {
     clearTimeout(timer);
     loginChild = null;
     loginResult = result;
+    if (privateHome) {
+      try {
+        fs.rmSync(privateHome, { recursive: true, force: true });
+      } catch {}
+    }
   };
   // Undo the sign-out described above when the flow produced nothing. Only when
   // there is genuinely no login on disk: a successful `codex login` has already
@@ -811,6 +879,7 @@ function startLogin() {
       return settle({ ok: false, error: stale ? 'This machine’s Codex CLI is too old to add an account from the browser — update Codex and try again.' : text.slice(-500) || `login exited with code ${code}` });
     }
     try {
+      if (privateHome) return settle({ ok: true, account: adoptPrivateLogin(privateHome) });
       const account = saveCurrentAccount();
       hooks.invalidateModels();
       hooks.reloadCodex();
@@ -992,6 +1061,36 @@ if (require.main === module) {
     assert.strictEqual(missing.ok, false, 'unknown account fails preflight');
     assert.strictEqual(missing.checks[0].status, 'fail', 'and says which step failed');
 
-    console.log('✓ codex-accounts self-check: identity, usability, switch verification + oauth-probe predicates hold');
+    // Add account saves privately and leaves the live login alone, unless it is
+    // the live account signed in again. Throwaway HOME and CODEX_HOME.
+    if (process.platform !== 'win32') {
+      const home = fs.mkdtempSync(path.join(os.tmpdir(), 'td-codex-add-'));
+      const was = { HOME: process.env.HOME, CODEX_HOME: process.env.CODEX_HOME };
+      process.env.HOME = home;
+      process.env.CODEX_HOME = path.join(home, '.codex');
+      fs.mkdirSync(process.env.CODEX_HOME);
+      const priv = path.join(home, 'private');
+      fs.mkdirSync(priv);
+      const authFor = (id) => JSON.stringify({ auth_mode: 'chatgpt', tokens: { id_token: 'garbage', refresh_token: `rt-${id}`, account_id: id } });
+      try {
+        fs.writeFileSync(credentialsPath(), authFor('acct-A'));
+        fs.writeFileSync(path.join(priv, 'auth.json'), authFor('acct-B'));
+        const added = adoptPrivateLogin(priv);
+        assert.strictEqual(added.orgId, 'acct-B', 'the new account is saved');
+        assert.strictEqual(added.active, false, 'and is not active');
+        assert.strictEqual(readLiveCredentials(), authFor('acct-A'), 'the live login is untouched');
+        fs.writeFileSync(path.join(priv, 'auth.json'), authFor('acct-A'));
+        assert.strictEqual(adoptPrivateLogin(priv).active, true, 'the live account signed in again goes live');
+        fs.rmSync(path.join(priv, 'auth.json'));
+        assert.throws(() => adoptPrivateLogin(priv), /no login behind/, 'a sign-in that left nothing says so');
+      } finally {
+        process.env.HOME = was.HOME;
+        if (was.CODEX_HOME === undefined) delete process.env.CODEX_HOME;
+        else process.env.CODEX_HOME = was.CODEX_HOME;
+        fs.rmSync(home, { recursive: true, force: true });
+      }
+    }
+
+    console.log('✓ codex-accounts self-check: identity, usability, switch verification, oauth-probe + private-add predicates hold');
   })();
 }
